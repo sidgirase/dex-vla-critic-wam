@@ -79,17 +79,20 @@ scratch = os.environ.get("SCRATCH", os.path.expanduser("~/scratch"))
 target = os.path.join(scratch, "capstone_datasets", "RFT-reference-trajectory")
 os.makedirs(target, exist_ok=True)
 
-# Download all 191 simulation logs + metadata + first 12 success & 10 failure episodes (fast ~20s download on PACE)
+# Download all 191 simulation logs (including _shard_v* aborted P7 slips) + metadata + 16 success & 12 failure episodes
 allow_patterns = [
     "meta/*",
     "logs/*.log",
+    "_shard_v*/*.log",
+    "failure/_shard_v*/*.log",
+    "failure at last/meta/*",
     "failure at last/logs/*.log",
     "data/chunk-000/episode_00000*.parquet",
     "data/chunk-000/episode_00001[0-5].parquet",
-    "failure at last/data/chunk-000/episode_00000*.parquet",
+    "failure at last/data/chunk-000/episode_0000[0-3]*.parquet",
     "videos/chunk-000/*/episode_00000*.mp4",
     "videos/chunk-000/*/episode_00001[0-5].mp4",
-    "failure at last/videos/chunk-000/*/episode_00000*.mp4",
+    "failure at last/videos/chunk-000/*/episode_0000[0-3]*.mp4",
 ]
 print(f"Downloading HenryZ07/RFT-reference-trajectory directly from HuggingFace -> {target} ...")
 snapshot_download(
@@ -108,10 +111,12 @@ python -u "$REPO_DIR/scripts/run_comprehensive_benchmarks.py" \
     --rft_root "$SCRATCH/capstone_datasets/RFT-reference-trajectory" \
     --urdf_path "$REPO_DIR/assets/vega_u_wuji_hand2.urdf" \
     --full_pace \
+    --run_tag run_3 \
     --epochs_wm 100 \
     --epochs_critic 100
 
 python -u "$REPO_DIR/scripts/render_experiment_videos.py"
 python -u "$REPO_DIR/scripts/render_math_proof_videos.py"
+python -u "$REPO_DIR/scripts/render_run3_detailed_demos.py"
 
-echo "[COMPLETE] PACE-ICE GPU Training, Benchmarking & Video Rendering Finished!"
+echo "[COMPLETE] PACE-ICE Run #3 GPU Training, Benchmarking & Video Rendering Finished!"

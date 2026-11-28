@@ -12,3 +12,5 @@ logs/
 *.err
 *.out
 .DS_Store
+models/local_preflight/
+dex-vla-critic-wam/

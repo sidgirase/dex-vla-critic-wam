@@ -193,7 +193,7 @@ def render_proof_1_dlt_and_visual_hull(
 
         pred_j_world = recon.triangulate_keypoints_dlt(kp2d_by_cam, proj_matrices)
         mpjpe_mm = float(np.mean(np.linalg.norm(pred_j_world - gt_j_world, axis=1)) * 1000.0)
-        pred_obj_world = recon.visual_hull_space_carving(masks_by_cam, proj_matrices, np.mean(gt_obj_world, axis=0), grid_res=24)
+        pred_obj_world = recon.visual_hull_space_carving(masks_by_cam, proj_matrices, volume_center=None, grid_res=24)
 
         cd_t, _ = compute_chamfer_and_emd(
             torch.from_numpy(pred_obj_world),

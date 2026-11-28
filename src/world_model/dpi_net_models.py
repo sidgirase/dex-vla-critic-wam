@@ -183,6 +183,7 @@ class PointTransformerWorldModel(nn.Module):
 
     def __init__(self, node_dim: int = 7, hidden_dim: int = 128, num_layers: int = 3, nhead: int = 4):
         super().__init__()
+        self.hidden_dim = hidden_dim
         self.node_encoder = nn.Sequential(
             nn.Linear(node_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
@@ -203,9 +204,13 @@ class PointTransformerWorldModel(nn.Module):
             nn.Linear(hidden_dim, 3),
         )
 
-    def forward(self, x: torch.Tensor, edge_index: torch.Tensor = None, edge_attr: torch.Tensor = None) -> torch.Tensor:
-        h = self.node_encoder(x).unsqueeze(0)  # [1, N, H]
-        h = self.transformer(h).squeeze(0)
+    def forward(self, x: torch.Tensor, edge_index: torch.Tensor = None, edge_attr: torch.Tensor = None, scene_size: int = 160) -> torch.Tensor:
+        h_flat = self.node_encoder(x)
+        if h_flat.size(0) > scene_size and h_flat.size(0) % scene_size == 0:
+            bsz = h_flat.size(0) // scene_size
+            h = self.transformer(h_flat.view(bsz, scene_size, self.hidden_dim)).reshape(-1, self.hidden_dim)
+        else:
+            h = self.transformer(h_flat.unsqueeze(0)).squeeze(0)
         return self.decoder(h)
 
 

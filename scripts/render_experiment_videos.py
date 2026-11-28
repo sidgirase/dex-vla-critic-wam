@@ -165,10 +165,10 @@ def render_video_4_dexycb_multiview_benchmark(
 
             left_panel = np.vstack([np.hstack([tiles[0], tiles[1]]), np.hstack([tiles[2], tiles[3]])])
 
-            # Perform 4-Camera RGB-Only DLT 3D Hand Triangulation + Visual-Hull 3D Object Carving
+            # Perform Zero-Oracle 4-Camera RGB-Only DLT 3D Hand Triangulation + Visual-Hull 3D Object Carving
             pred_j_world = recon.triangulate_keypoints_dlt(kp2d_by_cam, proj_matrices)
             mpjpe_mm = float(np.mean(np.linalg.norm(pred_j_world - gt_j_world, axis=1)) * 1000.0)
-            pred_obj_world = recon.visual_hull_space_carving(masks_by_cam, proj_matrices, np.mean(gt_obj_world, axis=0), grid_res=20)
+            pred_obj_world = recon.visual_hull_space_carving(masks_by_cam, proj_matrices, volume_center=None, grid_res=20)
             hand_p = recon.densify_hand_joints_to_particles(pred_j_world)
 
             hand_disp = (hand_p - prev_hand_p) if prev_hand_p is not None else np.zeros_like(hand_p)

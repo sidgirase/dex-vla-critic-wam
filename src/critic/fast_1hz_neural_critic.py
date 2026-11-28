@@ -186,13 +186,23 @@ class Fast1HzNeuralCritic(nn.Module):
         # Sequence layout: [CLS(0), TRACE(1), SINK(2), PROPRIO(3), VISUAL(4..35)]
         seq = torch.cat([cls_tok, trc_tok, sink_tok, prop_tok, visual_tokens_32], dim=1)
         seq_norm = self.norm1(seq)
-        attn_out, attn_weights = self.self_attn(seq_norm, seq_norm, seq_norm, need_weights=True)
+
+        # True pre-softmax SAGE sink-logit attenuation (Shukla & Kira, arXiv:2603.27898):
+        # Subtracts beta_sage = 2.5 from the [SINK] key column (index 2) for decision/trace queries (0, 1)
+        # before softmax inside MultiheadAttention, preventing ungrounded sink collapse at inference & training.
+        seq_len = seq_norm.size(1)
+        sage_attn_bias = torch.zeros((seq_len, seq_len), device=seq_norm.device, dtype=seq_norm.dtype)
+        sage_attn_bias[0:2, 2] = -2.5
+
+        attn_out, attn_weights = self.self_attn(
+            seq_norm, seq_norm, seq_norm, attn_mask=sage_attn_bias, need_weights=True
+        )
         h = seq + attn_out
         h = h + self.ffn(h)
 
         # SAGE Sink-Aware Grounding Score:
-        # Measures how much attention the [CLS] token (index 0) allocates to the 32 Visual+Proprio
-        # tokens (indices 3..35) relative to the [SINK] token (index 2).
+        # Measures attention mass allocated by [CLS] (index 0) to Visual+Proprio tokens (indices 3..35)
+        # relative to [SINK] (index 2) after pre-softmax sink-logit subtraction.
         cls_attn = attn_weights[:, 0, :]  # [B, 36]
         visual_mass = torch.sum(cls_attn[:, 3:], dim=-1)
         sink_mass = cls_attn[:, 2]
@@ -230,16 +240,25 @@ class Fast1HzNeuralCritic(nn.Module):
 
 class SlidingWindowPerceiverCache:
     """
-    Real 1 Hz Multi-Camera Visual Token Cache for `Fast1HzNeuralCritic`.
-    Caches the 8 Perceiver latent tokens for each of the 4 cameras across a temporal window
-    and only invokes `critic.encode_single_camera()` when a camera stream's mean absolute
-    pixel difference (MAD) exceeds `diff_threshold`.
+    Real 1 Hz Multi-Camera Temporal Ring-Buffer Visual Token Cache for `Fast1HzNeuralCritic`.
+    Maintains a `window_size`-frame temporal ring buffer of Perceiver latent tokens across the
+    4 cameras and only invokes `critic.encode_single_camera()` when a camera stream's mean
+    absolute pixel difference (MAD) exceeds `diff_threshold`.
     """
 
-    def __init__(self, diff_threshold: float = 0.012):
+    def __init__(self, diff_threshold: float = 0.012, window_size: int = 4):
         self.diff_threshold = diff_threshold
+        self.window_size = max(1, window_size)
         self.cached_tokens_by_cam: Dict[int, torch.Tensor] = {}
         self.last_small_img_by_cam: Dict[int, np.ndarray] = {}
+        self.temporal_ring: List[torch.Tensor] = []
+        self.total_cam_queries = 0
+        self.cache_hits = 0
+
+    def reset(self) -> None:
+        self.cached_tokens_by_cam.clear()
+        self.last_small_img_by_cam.clear()
+        self.temporal_ring.clear()
         self.total_cam_queries = 0
         self.cache_hits = 0
 
@@ -281,10 +300,25 @@ class SlidingWindowPerceiverCache:
                 rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
                 tensor = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0).to(device)
                 tok = critic.encode_single_camera(tensor, c_idx)
-                self.cached_tokens_by_cam[c_idx] = tok
-                self.last_small_img_by_cam[c_idx] = small
+                if use_cache:
+                    self.cached_tokens_by_cam[c_idx] = tok
+                    self.last_small_img_by_cam[c_idx] = small
 
             tokens_list.append(tok)
 
-        hit_rate = tick_hits / 4.0
-        return torch.cat(tokens_list, dim=1), hit_rate
+        step_tokens = torch.cat(tokens_list, dim=1)
+        if use_cache:
+            self.temporal_ring.append(step_tokens)
+            if len(self.temporal_ring) > self.window_size:
+                self.temporal_ring.pop(0)
+            # Exponentially recency-weighted temporal fusion across the 4-step ring buffer
+            weights = torch.tensor(
+                [0.5 ** (len(self.temporal_ring) - 1 - k) for k in range(len(self.temporal_ring))],
+                device=device,
+                dtype=step_tokens.dtype,
+            )
+            weights = weights / torch.sum(weights)
+            fused = sum(w * t_k for w, t_k in zip(weights, self.temporal_ring))
+            return fused, tick_hits / 4.0
+
+        return step_tokens, 0.0

@@ -193,6 +193,7 @@ class ExactVegaWujiURDFKinematics:
         l_particles = self._densify_wuji_links(l_links_3d, n_left_particles)
 
         return {
+            "transforms_all": T_map,
             "right_wrist_se3": T_map.get("r_wrist", np.eye(4, dtype=np.float32)),
             "left_wrist_se3": T_map.get("l_wrist", np.eye(4, dtype=np.float32)),
             "right_hand_links_3d": r_links_3d,
@@ -201,6 +202,83 @@ class ExactVegaWujiURDFKinematics:
             "left_hand_particles": l_particles,
             "hand_particles": np.vstack([r_particles, l_particles]),
         }
+
+    @staticmethod
+    def compute_calibrated_4cam_projections(transforms_all: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
+        """
+        Builds 3x4 world-to-camera projection matrices P_c(q_t) = K_c @ T_{w<-c}(q_t)^{-1}
+        for the 4 VegaU RGB cameras (`ego_view`, `side_view`, `left_wrist_view`, `right_wrist_view`)
+        using live URDF SE(3) link poses and fixed mount offsets.
+        """
+        def _look_at_c2w(cam_pos: np.ndarray, target: np.ndarray, up: np.ndarray = np.array([0.0, 0.0, 1.0], dtype=np.float32)) -> np.ndarray:
+            z_ax = target - cam_pos
+            z_ax = z_ax / max(float(np.linalg.norm(z_ax)), 1e-6)
+            x_ax = np.cross(z_ax, up)
+            if float(np.linalg.norm(x_ax)) < 1e-5:
+                x_ax = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+            x_ax = x_ax / max(float(np.linalg.norm(x_ax)), 1e-6)
+            y_ax = np.cross(z_ax, x_ax)
+            T = np.eye(4, dtype=np.float32)
+            T[:3, 0] = x_ax
+            T[:3, 1] = -y_ax
+            T[:3, 2] = z_ax
+            T[:3, 3] = cam_pos
+            return T
+
+        work_center = np.array([0.0, 0.46, 0.88], dtype=np.float32)
+        T_head = transforms_all.get("head_link3", transforms_all.get("base_link", np.eye(4, dtype=np.float32)))
+        ego_pos = T_head[:3, 3] + np.array([0.0, 0.08, 0.42], dtype=np.float32)
+        side_pos = np.array([0.58, 0.82, 1.18], dtype=np.float32)
+
+        T_rw = transforms_all.get("r_wrist", np.eye(4, dtype=np.float32))
+        T_lw = transforms_all.get("l_wrist", np.eye(4, dtype=np.float32))
+        T_mount_r = np.eye(4, dtype=np.float32)
+        T_mount_r[:3, 3] = np.array([0.0, 0.05, 0.04], dtype=np.float32)
+        T_mount_l = np.eye(4, dtype=np.float32)
+        T_mount_l[:3, 3] = np.array([0.0, 0.05, 0.04], dtype=np.float32)
+
+        c2w_map = {
+            "ego_view": _look_at_c2w(ego_pos, work_center),
+            "side_view": _look_at_c2w(side_pos, work_center),
+            "left_wrist_view": T_lw @ T_mount_l,
+            "right_wrist_view": T_rw @ T_mount_r,
+        }
+        intrinsics_norm = {
+            "ego_view": np.array([[1.15, 0.0, 0.5], [0.0, 1.45, 0.5], [0.0, 0.0, 1.0]], dtype=np.float32),
+            "side_view": np.array([[1.20, 0.0, 0.5], [0.0, 1.55, 0.5], [0.0, 0.0, 1.0]], dtype=np.float32),
+            "left_wrist_view": np.array([[1.05, 0.0, 0.5], [0.0, 1.25, 0.5], [0.0, 0.0, 1.0]], dtype=np.float32),
+            "right_wrist_view": np.array([[1.05, 0.0, 0.5], [0.0, 1.25, 0.5], [0.0, 0.0, 1.0]], dtype=np.float32),
+        }
+        proj: Dict[str, np.ndarray] = {}
+        for cname, T_c2w in c2w_map.items():
+            T_w2c = np.linalg.inv(T_c2w).astype(np.float32)
+            proj[cname] = intrinsics_norm[cname] @ T_w2c[:3, :4]
+        return proj
+
+    @staticmethod
+    def triangulate_2d_norm_centroids_dlt(
+        uv_norm_by_cam: Dict[str, Tuple[float, float]],
+        proj_norm_by_cam: Dict[str, np.ndarray],
+    ) -> Optional[np.ndarray]:
+        """DLT SVD ray triangulation from normalized [0,1] multi-camera centroids across >=2 views."""
+        A_rows = []
+        for cname, (u_n, v_n) in uv_norm_by_cam.items():
+            if cname not in proj_norm_by_cam:
+                continue
+            P = proj_norm_by_cam[cname]
+            A_rows.append(u_n * P[2] - P[0])
+            A_rows.append(v_n * P[2] - P[1])
+        if len(A_rows) < 4:
+            return None
+        A = np.array(A_rows, dtype=np.float64)
+        _, _, Vt = np.linalg.svd(A)
+        X_h = Vt[-1]
+        if abs(X_h[3]) <= 1e-7:
+            return None
+        pt = (X_h[:3] / X_h[3]).astype(np.float32)
+        if not np.all(np.isfinite(pt)) or float(np.linalg.norm(pt)) > 3.0:
+            return None
+        return np.clip(pt, np.array([-0.55, 0.10, 0.72], dtype=np.float32), np.array([0.55, 0.90, 1.35], dtype=np.float32))
 
     @staticmethod
     def _densify_wuji_links(links_21: np.ndarray, num_particles: int) -> np.ndarray:

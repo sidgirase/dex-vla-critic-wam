@@ -223,20 +223,51 @@ class DexYCBMultiViewReconstructor:
         dense_pts = np.vstack(pts)
         return farthest_point_sampling(dense_pts, self.num_hand_particles)
 
+    def triangulate_mask_centroid_dlt(
+        self,
+        masks_by_cam: Dict[str, np.ndarray],
+        proj_matrices_by_cam: Dict[str, np.ndarray],
+    ) -> Optional[np.ndarray]:
+        """
+        Triangulates the 3D bounding-volume center strictly from 2D RGB object mask centroids
+        across calibrated views via DLT SVD (zero ground-truth pose_y or depth oracle used).
+        """
+        A_rows = []
+        for cam_id, mask in masks_by_cam.items():
+            ys, xs = np.where(mask > 0)
+            if len(xs) < 15 or cam_id not in proj_matrices_by_cam:
+                continue
+            u, v = float(np.mean(xs)), float(np.mean(ys))
+            P = proj_matrices_by_cam[cam_id]
+            A_rows.append(u * P[2] - P[0])
+            A_rows.append(v * P[2] - P[1])
+        if len(A_rows) < 4:
+            return None
+        A = np.array(A_rows, dtype=np.float64)
+        _, _, Vt = np.linalg.svd(A)
+        X_hom = Vt[-1]
+        if abs(X_hom[3]) <= 1e-8:
+            return None
+        return (X_hom[:3] / X_hom[3]).astype(np.float32)
+
     def visual_hull_space_carving(
         self,
         masks_by_cam: Dict[str, np.ndarray],
         proj_matrices_by_cam: Dict[str, np.ndarray],
-        volume_center: np.ndarray,
+        volume_center: Optional[np.ndarray] = None,
         half_extent: float = 0.14,
         grid_res: int = 26,
     ) -> np.ndarray:
         """
         Multi-View Visual Hull Space Carving from 2D RGB segmentation masks (no depth map).
-        Projects a 3D voxel grid into each calibrated camera view and retains voxels whose
+        Centers the 3D voxel grid via DLT triangulation of 2D mask centroids when volume_center
+        is omitted, projects the grid into each calibrated camera view, and retains voxels whose
         projections fall inside the 2D object silhouette across >= (N_cams - 1) views.
-        Extracts boundary surface voxels and samples `self.num_obj_particles` via FPS.
         """
+        if volume_center is None:
+            volume_center = self.triangulate_mask_centroid_dlt(masks_by_cam, proj_matrices_by_cam)
+        if volume_center is None:
+            volume_center = np.array([0.0, 0.0, 0.85], dtype=np.float32)
         lin = np.linspace(-half_extent, half_extent, grid_res, dtype=np.float32)
         gx, gy, gz = np.meshgrid(lin, lin, lin, indexing="ij")
         voxels = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=-1) + volume_center.reshape(1, 3)
@@ -407,9 +438,8 @@ class DexYCBMultiViewReconstructor:
                     err_mm = np.linalg.norm(pred_joints_world[valid_j] - gt_joints_world[valid_j], axis=1) * 1000.0
                     mpjpe_list_mm.append(float(np.mean(err_mm)))
 
-                # 2. Reconstruct 3D object particles from 4-view 2D silhouettes via Visual-Hull Space Carving
-                vol_center = np.mean(gt_obj_world, axis=0)
-                pred_obj_world = self.visual_hull_space_carving(masks_by_cam, proj_matrices, vol_center)
+                # 2. Reconstruct 3D object particles strictly from 4-view 2D silhouettes (DLT centroid + Visual Hull)
+                pred_obj_world = self.visual_hull_space_carving(masks_by_cam, proj_matrices, volume_center=None)
 
                 diff = pred_obj_world[:, None, :] - gt_obj_world[None, :, :]
                 dist_sq = np.sum(diff ** 2, axis=-1)
@@ -510,14 +540,13 @@ class DexYCBMultiViewReconstructor:
                             masks_by_cam[s] = (l_s["seg"] == target_ycb).astype(np.uint8)
                     j_world = self.triangulate_keypoints_dlt(kp2d_by_cam, proj_matrices)
                     hand_p = self.densify_hand_joints_to_particles(j_world)
-
-                    obj_cam = (pose_y[:, :3] @ canon_fps.T + pose_y[:, 3:4]).T
-                    obj_hom = np.hstack([obj_cam, np.ones((len(obj_cam), 1), dtype=np.float32)])
-                    gt_center = np.mean((T_c2w @ obj_hom.T).T[:, :3], axis=0)
-                    obj_p = self.visual_hull_space_carving(masks_by_cam, proj_matrices, gt_center, grid_res=18)
+                    dlt_center = self.triangulate_mask_centroid_dlt(masks_by_cam, proj_matrices)
+                    if dlt_center is None:
+                        dlt_center = np.mean(hand_p, axis=0)
+                    obj_p = self.visual_hull_space_carving(masks_by_cam, proj_matrices, volume_center=dlt_center, grid_res=18)
                 return hand_p, obj_p
 
-            # Always pair physical step (f_idx, f_idx + 3) so dt is invariant to sampling stride
+            # Always pair physical step (f_idx, f_idx + 3) and 4-step chain (f_idx .. f_idx + 12) invariant to stride
             for f_idx in range(5, meta["num_frames"] - 5, frame_stride):
                 hp_t, op_t = _extract_single_frame(f_idx)
                 hp_n, op_n = _extract_single_frame(f_idx + 3)
@@ -526,6 +555,18 @@ class DexYCBMultiViewReconstructor:
                 hand_disp = hp_n - hp_t
                 obj_disp = op_n - op_t
                 if float(np.linalg.norm(hand_disp)) > 1e-4:
+                    rollout_4 = None
+                    if f_idx + 12 < meta["num_frames"] - 2:
+                        chain_pts = [_extract_single_frame(f_idx + 3 * m) for m in range(5)]
+                        if all(cp[0] is not None and cp[1] is not None for cp in chain_pts):
+                            rollout_4 = [
+                                {
+                                    "hand_p": chain_pts[m][0],
+                                    "hand_disp": chain_pts[m + 1][0] - chain_pts[m][0],
+                                    "gt_next_obj_p": chain_pts[m + 1][1],
+                                }
+                                for m in range(4)
+                            ]
                     transitions.append({
                         "domain": "dexycb_human",
                         "hand_p": hp_t,
@@ -533,6 +574,7 @@ class DexYCBMultiViewReconstructor:
                         "hand_disp": hand_disp,
                         "target_obj_disp": obj_disp,
                         "next_obj_p": op_n,
+                        "rollout_4": rollout_4,
                     })
 
         return transitions
