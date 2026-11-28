@@ -105,6 +105,10 @@ snapshot_download(
 print("HuggingFace direct dataset download complete!")
 PY
 
+if [ -f "$REPO_DIR/data/rft_191_logs.tar.gz" ]; then
+    tar -xzf "$REPO_DIR/data/rft_191_logs.tar.gz" -C "$SCRATCH/capstone_datasets/RFT-reference-trajectory"
+fi
+
 export PYTHONUNBUFFERED=1
 python -u "$REPO_DIR/scripts/run_comprehensive_benchmarks.py" \
     --dexycb_root "$DEXYCB_TARGET" \
