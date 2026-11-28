@@ -1282,8 +1282,13 @@ def main() -> None:
 
     log_audit = audit_191_rft_logs(args.rft_root)
 
+    run_label = (
+        f"{args.run_tag}_PACE_ICE_CUDA_ZeroLeakage_EpisodeSplit"
+        if device.type == "cuda"
+        else (f"{args.run_tag}_FullScale_100Epoch_ZeroLeakage_EpisodeSplit" if is_full else f"{args.run_tag}_Local_CPU_Preflight")
+    )
     full_report = {
-        "run_id": f"{args.run_tag}_PACE_ICE_CUDA_ZeroLeakage_EpisodeSplit" if is_full else f"{args.run_tag}_Local_CPU_Preflight",
+        "run_id": run_label,
         "execution_device": str(device),
         "cuda_gpu_name": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
         "methodological_fixes_verified": [
