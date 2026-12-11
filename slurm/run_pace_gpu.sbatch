@@ -3,8 +3,8 @@
 #SBATCH --nodes=1
 #SBATCH --cpus-per-task=4
 #SBATCH --gres=gpu:1
-#SBATCH --time=00:45:00
-#SBATCH --mem=24G
+#SBATCH --time=01:30:00
+#SBATCH --mem=32G
 #SBATCH --output=logs/pace_gpu_%j.out
 #SBATCH --error=logs/pace_gpu_%j.err
 # ==============================================================================
