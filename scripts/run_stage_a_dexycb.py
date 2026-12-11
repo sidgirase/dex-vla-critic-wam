@@ -60,13 +60,25 @@ def _mask_metrics(pred_m: np.ndarray, gt_m: np.ndarray) -> Tuple[float, float, f
     return iou, bf1, swap
 
 
+def _has_multiview_rgb(seq_dir: str, min_cams: int = 4) -> bool:
+    cam_dirs = [d for d in glob.glob(os.path.join(seq_dir, "*")) if os.path.isdir(d)]
+    valid = sum(
+        1 for d in cam_dirs
+        if glob.glob(os.path.join(d, "color_*.jpg")) and glob.glob(os.path.join(d, "labels_*.npz"))
+    )
+    return valid >= min_cams
+
+
 def _build_or_load_split(dex_root: str, split_path: str, train_frac: float = 0.65) -> Dict[str, List[str]]:
     if os.path.exists(split_path):
         with open(split_path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            cached = json.load(f)
+        if cached.get("test_sequences"):
+            return cached
     seq_dirs = sorted(glob.glob(os.path.join(dex_root, "20200709-subject-01", "2020*")))
     if not seq_dirs:
         seq_dirs = sorted(glob.glob(os.path.join(dex_root, "*", "2020*")))
+    seq_dirs = [s for s in seq_dirs if _has_multiview_rgb(s, min_cams=4)]
     seqs = [os.path.basename(s) for s in seq_dirs]
     n_tr = max(1, int(round(train_frac * len(seqs)))) if len(seqs) > 1 else len(seqs)
     split = {"train_sequences": seqs[:n_tr], "test_sequences": seqs[n_tr:] if len(seqs) > 1 else seqs}
@@ -92,8 +104,10 @@ def evaluate_stage_a(args: argparse.Namespace) -> Dict[str, Any]:
     recon = DexYCBMultiViewReconstructor(args.dex_root, num_hand_particles=60, num_obj_particles=100)
     split = _build_or_load_split(args.dex_root, args.split_path, train_frac=0.65)
     test_names = set(split["test_sequences"])
-    all_seq_dirs = sorted(glob.glob(os.path.join(recon.subj_dir, "2020*")))
+    all_seq_dirs = [d for d in sorted(glob.glob(os.path.join(recon.subj_dir, "2020*"))) if _has_multiview_rgb(d, min_cams=4)]
     test_dirs = [d for d in all_seq_dirs if os.path.basename(d) in test_names][:args.max_sequences]
+    if not test_dirs and len(all_seq_dirs) == 1:
+        test_dirs = all_seq_dirs[:1]
     if not test_dirs:
         test_dirs = all_seq_dirs[:max(1, args.max_sequences)]
 
@@ -119,12 +133,23 @@ def evaluate_stage_a(args: argparse.Namespace) -> Dict[str, Any]:
         meta = parse_meta_yml(os.path.join(seq_dir, "meta.yml"))
         ext_path = os.path.join(recon.calib_dir, f"extrinsics_{meta['extrinsics_id']}", "extrinsics.yml")
         extrinsics = parse_dexycb_extrinsics(ext_path)
-        serials_all = [s for s in meta["serials"] if s in extrinsics and s in recon.intrinsics_cache]
-        if len(serials_all) < 5:
+        serials_rgb = [
+            s for s in meta["serials"]
+            if s in extrinsics and s in recon.intrinsics_cache
+            and glob.glob(os.path.join(seq_dir, s, "color_*.jpg"))
+            and glob.glob(os.path.join(seq_dir, s, "labels_*.npz"))
+        ]
+        if len(serials_rgb) < 4:
             continue
-        cam4, cam5 = serials_all[:4], serials_all[4]
+        cam4 = serials_rgb[:4]
+        serials_lbl = [
+            s for s in meta["serials"]
+            if s not in cam4 and s in extrinsics and s in recon.intrinsics_cache
+            and glob.glob(os.path.join(seq_dir, s, "labels_*.npz"))
+        ]
+        cam5 = serials_lbl[0] if serials_lbl else None
         proj4 = {s: recon.intrinsics_cache[s] @ np.linalg.inv(extrinsics[s]).astype(np.float32)[:3, :4] for s in cam4}
-        proj5 = recon.intrinsics_cache[cam5] @ np.linalg.inv(extrinsics[cam5]).astype(np.float32)[:3, :4]
+        proj5 = (recon.intrinsics_cache[cam5] @ np.linalg.inv(extrinsics[cam5]).astype(np.float32)[:3, :4]) if cam5 else None
 
         target_id = meta["target_ycb_id"]
         ycb_name = YCB_CLASSES.get(target_id, "object").split("_", 1)[-1].replace("_", " ")
@@ -152,18 +177,24 @@ def evaluate_stage_a(args: argparse.Namespace) -> Dict[str, Any]:
                 gt_masks4[s] = (lbl["seg"] == target_id).astype(np.uint8)
                 pose_y = lbl["pose_y"][meta["grasp_ind"]]
                 j3d = lbl["joint_3d"][0]
-                if gt_obj_world is None and not np.allclose(pose_y, 0.0) and np.all(j3d > -0.9):
+                if gt_obj_world is None and not np.allclose(pose_y, 0.0):
                     T_c2w = extrinsics[s]
                     oc = (pose_y[:, :3] @ canon_fps.T + pose_y[:, 3:4]).T
                     oh = np.hstack([oc, np.ones((len(oc), 1), dtype=np.float32)])
                     gt_obj_world = (T_c2w @ oh.T).T[:, :3].astype(np.float32)
+                if hand_anchor is None and np.all(j3d > -0.9):
+                    T_c2w = extrinsics[s]
                     jh = np.hstack([j3d, np.ones((21, 1), dtype=np.float32)])
                     hand_anchor = np.mean((T_c2w @ jh.T).T[:, :3], axis=0).astype(np.float32)
 
-            lp5 = os.path.join(seq_dir, cam5, f"labels_{f_idx:06d}.npz")
-            if not ok or gt_obj_world is None or not os.path.exists(lp5):
+            if not ok or gt_obj_world is None:
                 continue
-            gt_m5 = (np.load(lp5)["seg"] == target_id).astype(np.uint8)
+            gt_m5 = None
+            if cam5 is not None:
+                lp5 = os.path.join(seq_dir, cam5, f"labels_{f_idx:06d}.npz")
+                if not os.path.exists(lp5):
+                    continue
+                gt_m5 = (np.load(lp5)["seg"] == target_id).astype(np.uint8)
 
             res = segmenter.segment_tick(
                 frames4,
@@ -211,24 +242,26 @@ def evaluate_stage_a(args: argparse.Namespace) -> Dict[str, Any]:
             f15s.append(f15)
 
             # Held-Out Camera 5 reprojection check
-            oh, ow = gt_m5.shape[:2]
-            xh = np.hstack([pred_obj, np.ones((len(pred_obj), 1), dtype=np.float32)])
-            uvw5 = (proj5 @ xh.T).T
-            valid5 = uvw5[:, 2] > 0.05
-            proj_m5 = np.zeros_like(gt_m5)
-            if valid5.any():
-                pu = (uvw5[valid5, 0] / uvw5[valid5, 2]).astype(np.int32)
-                pv = (uvw5[valid5, 1] / uvw5[valid5, 2]).astype(np.int32)
-                inside = (pu >= 0) & (pu < ow) & (pv >= 0) & (pv < oh)
-                for uu, vv in zip(pu[inside], pv[inside]):
-                    cv2.circle(proj_m5, (int(uu), int(vv)), 5, 1, -1)
-            c5_iou, _, _ = _mask_metrics(proj_m5, gt_m5)
-            cam5_ious.append(c5_iou)
+            c5_iou, c5_err = 0.0, 0.0
+            if gt_m5 is not None and proj5 is not None:
+                oh, ow = gt_m5.shape[:2]
+                xh = np.hstack([pred_obj, np.ones((len(pred_obj), 1), dtype=np.float32)])
+                uvw5 = (proj5 @ xh.T).T
+                valid5 = uvw5[:, 2] > 0.05
+                proj_m5 = np.zeros_like(gt_m5)
+                if valid5.any():
+                    pu = (uvw5[valid5, 0] / uvw5[valid5, 2]).astype(np.int32)
+                    pv = (uvw5[valid5, 1] / uvw5[valid5, 2]).astype(np.int32)
+                    inside = (pu >= 0) & (pu < ow) & (pv >= 0) & (pv < oh)
+                    for uu, vv in zip(pu[inside], pv[inside]):
+                        cv2.circle(proj_m5, (int(uu), int(vv)), 5, 1, -1)
+                c5_iou, _, _ = _mask_metrics(proj_m5, gt_m5)
+                cam5_ious.append(c5_iou)
 
-            ys5, xs5 = np.where(gt_m5 > 0)
-            ysp, xsp = np.where(proj_m5 > 0)
-            c5_err = float(np.hypot(np.mean(xsp) - np.mean(xs5), np.mean(ysp) - np.mean(ys5))) if (len(xs5) and len(xsp)) else 100.0
-            cam5_errs.append(c5_err)
+                ys5, xs5 = np.where(gt_m5 > 0)
+                ysp, xsp = np.where(proj_m5 > 0)
+                c5_err = float(np.hypot(np.mean(xsp) - np.mean(xs5), np.mean(ysp) - np.mean(ys5))) if (len(xs5) and len(xsp)) else 100.0
+                cam5_errs.append(c5_err)
 
             pred_file.write(json.dumps({
                 "seq": os.path.basename(seq_dir), "f_idx": f_idx,

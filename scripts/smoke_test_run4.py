@@ -100,6 +100,9 @@ def main() -> None:
             yolo_weights="yolo11n-seg.pt", cross_view=0, keyframe_interval=15,
             frame_stride=10, max_sequences=2, max_frames_per_seq=20, cpu=True,
         ))
+        with open(os.path.join(work_dir, rid, "run_metrics.json"), "r", encoding="utf-8") as mf:
+            m_sa = json.load(mf)
+        assert m_sa["geometry_3d"]["num_frames_evaluated"] > 0, f"{rid} evaluated 0 frames!"
     winners = mgr.select_top2_stage_a(os.path.join(work_dir, "stage_a_winners.json"))
     print(f"    -> Stage A Top-2 Winner selector OK: {winners['winner_1']}, {winners['winner_2']}")
 
