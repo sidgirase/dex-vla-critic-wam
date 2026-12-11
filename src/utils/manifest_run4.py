@@ -10,11 +10,17 @@ Adapted from `VLM/final_project/LaneB/vlm_placement/utils/manifest.py`, extended
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 import subprocess
 import time
 from typing import Any, Dict, List, Optional
+
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None
 
 
 STAGE_A_SPECS: List[Dict[str, Any]] = [
@@ -248,37 +254,51 @@ class ManifestManagerRun4:
             pass
         return active
 
+    @contextmanager
+    def _locked(self):
+        os.makedirs(self.runs_root, exist_ok=True)
+        lock_path = f"{self.manifest_path}.lock"
+        with open(lock_path, "a+", encoding="utf-8") as lf:
+            if _fcntl is not None:
+                _fcntl.flock(lf.fileno(), _fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if _fcntl is not None:
+                    _fcntl.flock(lf.fileno(), _fcntl.LOCK_UN)
+
     def sync_from_disk(self) -> None:
-        if os.path.exists(self.manifest_path):
-            self.load()
-        active_slurm = self.get_active_slurm_jobs()
-        updated = False
-        for r in self.runs:
-            run_id = r["run_id"]
-            metrics_file = os.path.join(self.runs_root, run_id, "run_metrics.json")
-            if os.path.exists(metrics_file):
-                try:
-                    with open(metrics_file, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    sys_m = data.get("system", {})
-                    if r["status"] != "completed":
-                        r["status"] = "completed"
-                        r["peak_vram_gb"] = sys_m.get("peak_vram_gb")
-                        r["wall_sec"] = sys_m.get("wall_sec")
-                        r["completed_at"] = data.get("completed_at")
+        with self._locked():
+            if os.path.exists(self.manifest_path):
+                self.load()
+            active_slurm = self.get_active_slurm_jobs()
+            updated = False
+            for r in self.runs:
+                run_id = r["run_id"]
+                metrics_file = os.path.join(self.runs_root, run_id, "run_metrics.json")
+                if os.path.exists(metrics_file):
+                    try:
+                        with open(metrics_file, "r", encoding="utf-8") as f:
+                            data = json.load(f)
+                        sys_m = data.get("system", {})
+                        if r["status"] != "completed":
+                            r["status"] = "completed"
+                            r["peak_vram_gb"] = sys_m.get("peak_vram_gb")
+                            r["wall_sec"] = sys_m.get("wall_sec")
+                            r["completed_at"] = data.get("completed_at")
+                            updated = True
+                    except Exception:
+                        pass
+                elif r["status"] != "completed":
+                    if run_id in active_slurm:
+                        if r["status"] != "running":
+                            r["status"] = "running"
+                            updated = True
+                    elif r["status"] == "running":
+                        r["status"] = "pending"
                         updated = True
-                except Exception:
-                    pass
-            elif r["status"] != "completed":
-                if run_id in active_slurm:
-                    if r["status"] != "running":
-                        r["status"] = "running"
-                        updated = True
-                elif r["status"] == "running":
-                    r["status"] = "pending"
-                    updated = True
-        if updated:
-            self.save()
+            if updated:
+                self.save()
 
     def update_status(
         self,
@@ -289,23 +309,24 @@ class ManifestManagerRun4:
         error_message: Optional[str] = None,
         completed_at: Optional[str] = None,
     ) -> None:
-        if os.path.exists(self.manifest_path):
-            try:
-                self.load()
-            except Exception:
-                pass
-        r = self.get_run(run_id)
-        if r is not None:
-            r["status"] = status
-            if peak_vram_gb is not None:
-                r["peak_vram_gb"] = peak_vram_gb
-            if wall_sec is not None:
-                r["wall_sec"] = wall_sec
-            if error_message is not None:
-                r["error_message"] = error_message
-            if completed_at is not None:
-                r["completed_at"] = completed_at
-            self.save()
+        with self._locked():
+            if os.path.exists(self.manifest_path):
+                try:
+                    self.load()
+                except Exception:
+                    pass
+            r = self.get_run(run_id)
+            if r is not None:
+                r["status"] = status
+                if peak_vram_gb is not None:
+                    r["peak_vram_gb"] = peak_vram_gb
+                if wall_sec is not None:
+                    r["wall_sec"] = wall_sec
+                if error_message is not None:
+                    r["error_message"] = error_message
+                if completed_at is not None:
+                    r["completed_at"] = completed_at
+                self.save()
 
     def get_pending_runs(self, stage: Optional[str] = None) -> List[Dict[str, Any]]:
         self.sync_from_disk()
@@ -361,8 +382,10 @@ class ManifestManagerRun4:
             "hsv_ref": "S1_hsv",
             "ranked_candidates": candidates,
         }
-        with open(out_path, "w", encoding="utf-8") as f:
+        tmp_out = f"{out_path}.tmp.{os.getpid()}"
+        with open(tmp_out, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
+        os.replace(tmp_out, out_path)
         return payload
 
     def render_summary(self) -> str:

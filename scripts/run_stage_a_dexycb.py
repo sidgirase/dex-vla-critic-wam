@@ -83,8 +83,10 @@ def _build_or_load_split(dex_root: str, split_path: str, train_frac: float = 0.6
     n_tr = max(1, int(round(train_frac * len(seqs)))) if len(seqs) > 1 else len(seqs)
     split = {"train_sequences": seqs[:n_tr], "test_sequences": seqs[n_tr:] if len(seqs) > 1 else seqs}
     os.makedirs(os.path.dirname(os.path.abspath(split_path)), exist_ok=True)
-    with open(split_path, "w", encoding="utf-8") as f:
+    tmp_split = f"{split_path}.tmp.{os.getpid()}"
+    with open(tmp_split, "w", encoding="utf-8") as f:
         json.dump(split, f, indent=2)
+    os.replace(tmp_split, split_path)
     return split
 
 

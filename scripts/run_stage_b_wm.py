@@ -164,8 +164,13 @@ def run_stage_b1(args: argparse.Namespace) -> Dict[str, Any]:
     radius_m = args.radius_cm / 100.0
     hist_f = open(os.path.join(out_dir, "train_history.jsonl"), "w", encoding="utf-8")
 
-    # Pre-limit training batch size gracefully for 5s multi-step so runtime remains fast & bounded
-    max_train_per_ep = args.max_train_samples if args.max_train_samples > 0 else len(train_pool)
+    # Pre-limit training batch size gracefully for 2s/5s multi-step so runtime remains fast & bounded
+    if args.max_train_samples > 0:
+        max_train_per_ep = args.max_train_samples
+    elif args.horizon_sec >= 2.0:
+        max_train_per_ep = min(len(train_pool), 500)
+    else:
+        max_train_per_ep = len(train_pool)
     for ep in range(args.epochs):
         t_ep = time.perf_counter()
         model.train()

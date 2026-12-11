@@ -161,6 +161,7 @@ def _train_eval_student(
             trace_preds.append(out["pred_traces_uv"].view(-1, 8).cpu())
             valid_preds.append((torch.sigmoid(out["pred_trace_valid_logits"]).cpu() > 0.5).float())
 
+    use_cache = args.critic_variant != "student_cache_ablation"
     # Cache timing benchmark on up to 30 consecutive unseen ticks
     cache_lats, uncached_lats, hits = [], [], []
     ring = SlidingWindowPerceiverCache(diff_threshold=0.015, window_size=4)
@@ -175,7 +176,7 @@ def _train_eval_student(
             uncached_lats.append((time.perf_counter() - t_u) * 1000.0)
 
             t_c = time.perf_counter()
-            tok_c, hit_frac = ring.get_32_visual_tokens(model, raw, device, use_cache=True)
+            tok_c, hit_frac = ring.get_32_visual_tokens(model, raw, device, use_cache=use_cache)
             _ = model.forward_from_visual_tokens(tok_c, prop1)
             cache_lats.append((time.perf_counter() - t_c) * 1000.0)
             hits.append(float(hit_frac) * 100.0)
@@ -226,11 +227,13 @@ def _run_internvl_2b(
     te_items: List[Dict[str, Any]],
     device: torch.device,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    import re
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
     mid = "OpenGVLab/InternVL3-2B-hf"
     if device.type == "cuda":
-        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        cc_major = torch.cuda.get_device_capability(device)[0]
+        dtype = torch.bfloat16 if (cc_major >= 8 and torch.cuda.is_bf16_supported()) else torch.float16
     else:
         dtype = torch.float32
     proc = AutoProcessor.from_pretrained(mid)
@@ -249,8 +252,15 @@ def _run_internvl_2b(
         lcfg = LoraConfig(r=8, lora_alpha=16, target_modules=["self_attn.q_proj", "self_attn.v_proj"], lora_dropout=0.05, bias="none", task_type="CAUSAL_LM")
         model = get_peft_model(model, lcfg)
         for pname, param in model.named_parameters():
-            if "vision_tower" in pname:
+            if "vision_tower" in pname or "multi_modal_projector" in pname:
                 param.requires_grad = False
+        for mod_name, mod in model.named_modules():
+            if mod_name.endswith("vision_tower"):
+                _orig_vt_fwd = mod.forward
+                def _vt_no_grad(*f_args, _orig=_orig_vt_fwd, **f_kwargs):
+                    with torch.no_grad():
+                        return _orig(*f_args, **f_kwargs)
+                mod.forward = _vt_no_grad
         if hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
         if hasattr(model, "gradient_checkpointing_enable"):
@@ -269,8 +279,12 @@ def _run_internvl_2b(
             )
             target = f"PHASE={lbl['phase']}|FAULT={lbl['fault']}|GRASPED={lbl['pipette_grasped']}|STAND={lbl['stand_aligned']}"
             full_txt = f"{prompt}\n{target}"
-            raw_inp = proc(images=grid, text=full_txt, return_tensors="pt")
+            raw_inp = proc(images=grid, text=full_txt, crop_to_patches=False, return_tensors="pt")
             inp = {k: (v.to(device, dtype=dtype) if v.is_floating_point() else v.to(device)) for k, v in raw_inp.items()}
+            if step_i == 0:
+                pv_shape = tuple(inp["pixel_values"].shape) if "pixel_values" in inp else None
+                alloc_gb = torch.cuda.memory_allocated(device) / 1e9 if device.type == "cuda" else 0.0
+                print(f"[InternVL3-2B LoRA] dtype={dtype}, pixel_values={pv_shape}, seq_len={inp['input_ids'].shape[1]}, pre_alloc_gb={alloc_gb:.2f}", flush=True)
             labels = inp["input_ids"].clone()
             out = model(**inp, labels=labels)
             opt.zero_grad()
@@ -282,38 +296,59 @@ def _run_internvl_2b(
 
     model.eval()
     sub_te = te_items[:: max(1, len(te_items) // args.vlm_eval_windows)][: args.vlm_eval_windows]
-    lats, p_hits, f_hits, pddl_hits = [], [], [], []
+    lats, p_hits, pddl_hits = [], [], []
+    f_gt_list, f_pred_list = [], []
     preds_jsonl = []
 
     with torch.no_grad():
-        for it in sub_te:
+        for step_e, it in enumerate(sub_te):
             grid = _composite_2x2_pil(it["imgs_uint8"], it.get("trace_target_8") if use_trace_overlay else None).resize((448, 448), Image.BILINEAR)
             lbl = _pddl_label(it)
             prompt = (
                 "<image>\nVerify robot pipetting step for PDDL planner. "
                 "Reply EXACT format: PHASE=<name>|FAULT=<NOMINAL/FAULT>|GRASPED=<YES/NO/UNKNOWN>|STAND=<YES/NO>"
             )
-            raw_inp = proc(images=grid, text=prompt, return_tensors="pt")
+            raw_inp = proc(images=grid, text=prompt, crop_to_patches=False, return_tensors="pt")
             inp = {k: (v.to(device, dtype=dtype) if v.is_floating_point() else v.to(device)) for k, v in raw_inp.items()}
+            if step_e == 0 and "lora" not in args.critic_variant:
+                pv_shape = tuple(inp["pixel_values"].shape) if "pixel_values" in inp else None
+                alloc_gb = torch.cuda.memory_allocated(device) / 1e9 if device.type == "cuda" else 0.0
+                print(f"[InternVL3-2B Eval] dtype={dtype}, pixel_values={pv_shape}, seq_len={inp['input_ids'].shape[1]}, pre_alloc_gb={alloc_gb:.2f}", flush=True)
             t_s = time.perf_counter()
             gen = model.generate(**inp, max_new_tokens=28, do_sample=False)
             lats.append((time.perf_counter() - t_s) * 1000.0)
             txt = proc.batch_decode(gen[:, inp["input_ids"].shape[1] :], skip_special_tokens=True)[0].strip()
 
-            pred_fault = 1 if ("FAULT" in txt.upper() and "NOMINAL" not in txt.upper()) else 0
+            up = txt.upper()
+            m_f = re.search(r"FAULT\s*=\s*(FAULT|NOMINAL)", up)
+            if m_f:
+                pred_fault = 1 if m_f.group(1) == "FAULT" else 0
+            else:
+                pred_fault = 1 if ("FAULT" in up and "NOMINAL" not in up) else 0
             gt_fault = 1 if it["fault_label"] > 0 else 0
-            f_hits.append(int(pred_fault == gt_fault))
-            p_hits.append(int(lbl["phase"].split("_")[0] in txt.upper()))
-            g_pred = "YES" if "GRASPED=YES" in txt.upper() else ("NO" if "GRASPED=NO" in txt.upper() else "UNKNOWN")
+            f_gt_list.append(gt_fault)
+            f_pred_list.append(pred_fault)
+            p_hits.append(int(lbl["phase"].split("_")[0] in up))
+            g_pred = "YES" if "GRASPED=YES" in up else ("NO" if "GRASPED=NO" in up else "UNKNOWN")
             pddl_hits.append(int(g_pred == lbl["pipette_grasped"]))
             preds_jsonl.append({"ep_name": it["ep_name"], "f_idx": it["f_idx"], "gt_fault": gt_fault, "pred_fault": pred_fault, "raw_text": txt})
+
+    tp = sum(1 for a, b in zip(f_gt_list, f_pred_list) if a == 1 and b == 1)
+    fp = sum(1 for a, b in zip(f_gt_list, f_pred_list) if a == 0 and b == 1)
+    fn = sum(1 for a, b in zip(f_gt_list, f_pred_list) if a == 1 and b == 0)
+    tn = sum(1 for a, b in zip(f_gt_list, f_pred_list) if a == 0 and b == 0)
+    prec = tp / max(1, tp + fp)
+    rec = tp / max(1, tp + fn)
+    f1_pct = (2.0 * prec * rec / max(1e-8, prec + rec)) * 100.0
+    f_acc_pct = (tp + tn) / max(1, len(f_gt_list)) * 100.0
 
     mean_ms = float(np.mean(lats)) if lats else 0.0
     res = {
         "ten_phase_acc_pct": round(float(np.mean(p_hits) * 100.0), 2) if p_hits else 0.0,
         "phase_pm1_recall_pct": round(float(np.mean(p_hits) * 100.0), 2) if p_hits else 0.0,
-        "fault_acc_pct": round(float(np.mean(f_hits) * 100.0), 2) if f_hits else 0.0,
-        "fault_f1_pct": round(float(np.mean(f_hits) * 100.0), 2) if f_hits else 0.0,
+        "fault_acc_pct": round(f_acc_pct, 2),
+        "fault_f1_pct": round(f1_pct, 2),
+        "TP": tp, "FP": fp, "TN": tn, "FN": fn,
         "pddl_predicate_acc_pct": round(float(np.mean(pddl_hits) * 100.0), 2) if pddl_hits else 0.0,
         "cached_ms": round(mean_ms, 2),
         "cached_hz": round(1000.0 / max(mean_ms, 1e-3), 2),

@@ -61,8 +61,10 @@ def build_or_load_sim_split(
         "test_fail": [os.path.basename(p) for p in fail_pqs[n_f:]],
     }
     os.makedirs(os.path.dirname(os.path.abspath(split_path)), exist_ok=True)
-    with open(split_path, "w", encoding="utf-8") as f:
+    tmp_split = f"{split_path}.tmp.{os.getpid()}"
+    with open(tmp_split, "w", encoding="utf-8") as f:
         json.dump(split, f, indent=2)
+    os.replace(tmp_split, split_path)
     return split
 
 

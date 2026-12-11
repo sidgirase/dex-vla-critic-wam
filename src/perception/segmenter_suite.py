@@ -412,10 +412,17 @@ class MultiMethodSegmenter:
             if boxes is not None and len(boxes) > 0:
                 xyxy = boxes.xyxy.cpu().numpy()
                 confs = boxes.conf.cpu().numpy()
+                clss = boxes.cls.cpu().numpy().astype(int) if getattr(boxes, "cls", None) is not None else np.full(len(xyxy), -1, dtype=int)
+                has_non_person = any(int(clss[j]) != 0 for j in range(len(xyxy)))
                 for idx in range(len(xyxy)):
+                    if has_non_person and int(clss[idx]) == 0:
+                        continue
                     x0, y0, x1, y1 = [int(v) for v in xyxy[idx]]
                     x0, y0 = max(0, x0), max(0, y0)
                     x1, y1 = min(ow - 1, x1), min(oh - 1, y1)
+                    area = float(max(0, x1 - x0) * max(0, y1 - y0)) / float(max(1, oh * ow))
+                    if area < 0.0005 or area > 0.35:
+                        continue
                     m_bin = None
                     if masks is not None and idx < len(masks.data):
                         m_raw = masks.data[idx].cpu().numpy()
