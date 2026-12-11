@@ -238,6 +238,11 @@ def evaluate_stage_a(args: argparse.Namespace) -> Dict[str, Any]:
             }) + "\n")
 
     pred_file.close()
+    if not cent_errs_mm:
+        raise RuntimeError(
+            f"[Stage A FAILED] Zero DexYCB frames evaluated under dex_root={args.dex_root}. "
+            "Ensure Stage 0 finished extracting DexYCB before launching Stage A."
+        )
     peak_vram = round(float(torch.cuda.max_memory_allocated(device) / (1024 ** 3)), 3) if (device.type == "cuda") else 0.0
     lat_arr = np.array(latencies if latencies else [0.0], dtype=np.float32)
     mean_ms = float(np.mean(lat_arr))
