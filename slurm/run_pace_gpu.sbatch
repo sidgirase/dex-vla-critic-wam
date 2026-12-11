@@ -24,6 +24,8 @@ export PIP_CACHE_DIR="$SCRATCH/.cache/pip"
 export UV_CACHE_DIR="${SCRATCH}/uv_cache"
 export XDG_CACHE_HOME="${SCRATCH}/.cache"
 export TOKENIZERS_PARALLELISM=false
+export HF_HUB_DISABLE_XET=1
+export HF_HUB_DISABLE_SYMLINKS_WARNING=1
 
 mkdir -p "$REPO_DIR/logs" "$REPO_DIR/models" "$REPO_DIR/results" "$REPO_DIR/demo_videos" "$SCRATCH/capstone_datasets" "$HF_HOME" "$PIP_CACHE_DIR"
 
@@ -79,7 +81,7 @@ scratch = os.environ.get("SCRATCH", os.path.expanduser("~/scratch"))
 target = os.path.join(scratch, "capstone_datasets", "RFT-reference-trajectory")
 os.makedirs(target, exist_ok=True)
 
-# Download all 191 simulation logs (including _shard_v* aborted P7 slips) + metadata + 16 success & 12 failure episodes
+# Download all 191 simulation logs + ALL 58 nominal & 70 failure-at-last episodes for 65%/35% split
 allow_patterns = [
     "meta/*",
     "logs/*.log",
@@ -87,12 +89,10 @@ allow_patterns = [
     "failure/_shard_v*/*.log",
     "failure at last/meta/*",
     "failure at last/logs/*.log",
-    "data/chunk-000/episode_00000*.parquet",
-    "data/chunk-000/episode_00001[0-5].parquet",
-    "failure at last/data/chunk-000/episode_0000[0-3]*.parquet",
-    "videos/chunk-000/*/episode_00000*.mp4",
-    "videos/chunk-000/*/episode_00001[0-5].mp4",
-    "failure at last/videos/chunk-000/*/episode_0000[0-3]*.mp4",
+    "data/chunk-000/*.parquet",
+    "failure at last/data/chunk-000/*.parquet",
+    "videos/chunk-000/*/*.mp4",
+    "failure at last/videos/chunk-000/*/*.mp4",
 ]
 print(f"Downloading HenryZ07/RFT-reference-trajectory directly from HuggingFace -> {target} ...")
 snapshot_download(
@@ -116,6 +116,9 @@ python -u "$REPO_DIR/scripts/run_comprehensive_benchmarks.py" \
     --urdf_path "$REPO_DIR/assets/vega_u_wuji_hand2.urdf" \
     --full_pace \
     --run_tag run_3 \
+    --split_train_frac 0.65 \
+    --use_dino_segmenter \
+    --dino_keyframe_interval 15 \
     --epochs_wm 100 \
     --epochs_critic 100
 

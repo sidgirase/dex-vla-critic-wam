@@ -46,6 +46,7 @@ for sub in ("src/perception", "src/world_model", "src/critic"):
         sys.path.insert(0, p)
 
 from dexycb_multiview_loader import DexYCBMultiViewReconstructor, farthest_point_sampling
+from dino_fast_segmenter import FastDINOAutoSegmenter
 from vega_urdf_multiview_reconstructor import (
     ExactVegaWujiURDFKinematics,
     MultiViewObjectPoseNet,
@@ -191,8 +192,14 @@ def reconstruct_3d_objects_multiview_and_fk(
         if vis_24[base + 5] > 0.012:
             tube_uv_norm[cname] = (float(vis_24[base + 3]), float(vis_24[base + 4]))
 
-    dlt_pip = kin.triangulate_2d_norm_centroids_dlt(pip_uv_norm, proj_map)
-    dlt_tub = kin.triangulate_2d_norm_centroids_dlt(tube_uv_norm, proj_map)
+    dlt_pip, reproj_px_pip, inliers_pip = FastDINOAutoSegmenter.triangulate_robust_3d_with_error(pip_uv_norm, proj_map)
+    dlt_tub, _, _ = FastDINOAutoSegmenter.triangulate_robust_3d_with_error(tube_uv_norm, proj_map)
+    if dlt_pip is None:
+        dlt_pip = kin.triangulate_2d_norm_centroids_dlt(pip_uv_norm, proj_map)
+    if dlt_tub is None:
+        dlt_tub = kin.triangulate_2d_norm_centroids_dlt(tube_uv_norm, proj_map)
+    seg_info.setdefault("_triangulation", {})["pip_reproj_px"] = float(reproj_px_pip)
+    seg_info["_triangulation"]["pip_inliers"] = int(inliers_pip)
 
     # Determine which hand is actively caging the pipette from observable finger closure + wrist proximity
     r_close = float(np.linalg.norm(r_thumb - r_index))
@@ -201,9 +208,9 @@ def reconstruct_3d_objects_multiview_and_fk(
         d_r = float(np.linalg.norm(dlt_pip - r_caging))
         d_l = float(np.linalg.norm(dlt_pip - l_caging))
         kin_anchor = r_caging if d_r <= d_l else l_caging
-        # Inverse-variance blend: when >=3 views see the blue pipette clearly, trust visual triangulation higher;
+        # Inverse-variance blend: when >=2 inlier DINO/DLT views agree cleanly, trust visual triangulation higher;
         # if visually separated below both hands (high v_norm in side/ego view), allow physical drop displacement.
-        vis_weight = 0.55 if len(pip_uv_norm) >= 3 else 0.35
+        vis_weight = 0.72 if (inliers_pip >= 2 and reproj_px_pip < 95.0) else (0.55 if len(pip_uv_norm) >= 3 else 0.35)
         ego_v = vis_24[1] if vis_24[2] > 0.01 else 0.45
         side_v = vis_24[7] if vis_24[8] > 0.01 else 0.45
         if max(ego_v, side_v) > 0.74 and min(r_caging[2], l_caging[2]) > 0.88:
@@ -233,27 +240,36 @@ def build_vega_wuji_dataset_and_train_posenet(
     rft_root: str,
     urdf_path: str,
     device: torch.device,
-    max_succ_eps: int = 12,
-    max_fail_eps: int = 10,
+    max_succ_eps: int = 58,
+    max_fail_eps: int = 70,
+    train_frac: float = 0.65,
     frame_stride: int = 45,
     pose_epochs: int = 120,
+    use_dino_segmenter: bool = True,
+    dino_keyframe_interval: int = 20,
 ) -> Tuple[MultiViewObjectPoseNet, Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     Loads real 4-camera RGB frames + 54-DoF parquet states across success and failure episodes,
-    splits strictly by EPISODE ID (75% train episodes / 25% unseen test episodes), parses real
-    Isaac Lab `.log` phase steps, trains `MultiViewObjectPoseNet`, and builds leak-free transitions
-    and critic windows (plus consecutive-frame sequences for real cache latency benchmarking).
+    splits strictly by EPISODE ID (`train_frac=0.65` train / `1 - train_frac=0.35` unseen test),
+    uses `FastDINOAutoSegmenter` (zero HSV color rules) or HSV baseline, parses real Isaac Lab
+    `.log` phase steps, trains `MultiViewObjectPoseNet`, and builds leak-free transitions & critic windows.
     """
     kin = ExactVegaWujiURDFKinematics(urdf_path)
+    dino_seg = None
+    if use_dino_segmenter:
+        try:
+            dino_seg = FastDINOAutoSegmenter(device=device, keyframe_interval=dino_keyframe_interval)
+        except Exception as e:
+            print(f"  [Warn] FastDINOAutoSegmenter unavailable ({e}); falling back to HSV baseline.")
 
     succ_parquets = sorted(glob.glob(os.path.join(rft_root, "data", "chunk-000", "*.parquet")))[:max_succ_eps]
     fail_parquets = sorted(glob.glob(os.path.join(rft_root, "failure at last", "data", "chunk-000", "*.parquet")))[:max_fail_eps]
 
-    n_succ_train = max(1, int(round(0.75 * len(succ_parquets))))
-    n_fail_train = max(1, int(round(0.75 * len(fail_parquets)))) if fail_parquets else 0
-    if len(succ_parquets) >= 2 and n_succ_train == len(succ_parquets):
+    n_succ_train = max(1, int(round(train_frac * len(succ_parquets)))) if succ_parquets else 0
+    n_fail_train = max(1, int(round(train_frac * len(fail_parquets)))) if fail_parquets else 0
+    if len(succ_parquets) >= 2 and n_succ_train >= len(succ_parquets):
         n_succ_train = len(succ_parquets) - 1
-    if len(fail_parquets) >= 2 and n_fail_train == len(fail_parquets):
+    if len(fail_parquets) >= 2 and n_fail_train >= len(fail_parquets):
         n_fail_train = len(fail_parquets) - 1
 
     succ_set_train = set(succ_parquets[:n_succ_train])
@@ -272,6 +288,8 @@ def build_vega_wuji_dataset_and_train_posenet(
     critic_samples = []
     real_consecutive_stream: List[Dict[str, Any]] = []
     parsed_log_count = 0
+    reproj_errs_px: List[float] = []
+    inlier_cams_list: List[int] = []
 
     all_episodes = [(p, False, p in succ_set_train) for p in succ_parquets] + [
         (p, True, p in fail_set_train) for p in fail_parquets
@@ -304,13 +322,18 @@ def build_vega_wuji_dataset_and_train_posenet(
             parsed_log_count += 1
 
         ep_steps_record: List[Dict[str, Any]] = []
+        ep_fut_obs_by_base: Dict[int, np.ndarray] = {}
+        ep_trans_refs: List[Tuple[int, Dict[str, Any]]] = []
+        if dino_seg is not None:
+            dino_seg.reset_episode_state()
         f_idx = 0
         while f_idx < total_f:
             # Capture a dense 30-frame consecutive slice on the first held-out test episode for real cache timing
             capture_dense = (not is_train_ep) and (len(real_consecutive_stream) < 30) and (450 <= f_idx < 450 + 30 * 3) and (f_idx % 3 == 0)
             is_sample_tick = (f_idx % frame_stride == 0)
+            is_fut_05s_tick = (f_idx >= 15) and ((f_idx - 15) % frame_stride == 0)
 
-            if is_sample_tick or capture_dense:
+            if is_sample_tick or is_fut_05s_tick or capture_dense:
                 frames_by_cam = {}
                 read_ok = True
                 for c_key, cap in caps.items():
@@ -332,15 +355,22 @@ def build_vega_wuji_dataset_and_train_posenet(
                 r_wrist, r_thumb_tip, r_index_tip = r_links[0], r_links[4], r_links[8]
                 l_wrist, l_thumb_tip, l_index_tip = l_links[0], l_links[4], l_links[8]
 
-                vis_24, seg_info = extract_multiview_2d_features(frames_by_cam)
                 r_curl = float(np.mean(q_t[34:54]))
                 l_curl = float(np.mean(q_t[7:27]))
                 bimanual_dist = float(np.linalg.norm(r_wrist - l_wrist))
 
+                active_grasp_est = 0.5 * (r_thumb_tip + r_index_tip) if r_curl >= l_curl else 0.5 * (l_thumb_tip + l_index_tip)
+                if dino_seg is not None and (is_sample_tick or is_fut_05s_tick):
+                    proj_t = kin.compute_calibrated_4cam_projections(fk_res["transforms_all"])
+                    vis_24, seg_info = dino_seg.segment_4cam_tick(
+                        frames_by_cam, proj_map=proj_t, hand_anchor_3d=active_grasp_est
+                    )
+                else:
+                    vis_24, seg_info = extract_multiview_2d_features(frames_by_cam)
+
                 # STRICTLY LEAK-FREE 114D PROPRIOCEPTION + VISUAL OBSERVABLE VECTOR
                 # Zero `progress`, zero `is_fail`, zero `fault_label`!
                 stand_fixture_xyz = np.array([0.05, 0.48, 0.94], dtype=np.float32)
-                active_grasp_est = 0.5 * (r_thumb_tip + r_index_tip) if r_curl >= l_curl else 0.5 * (l_thumb_tip + l_index_tip)
                 obs_kin_vis_6 = np.array([
                     r_curl,
                     l_curl,
@@ -357,11 +387,24 @@ def build_vega_wuji_dataset_and_train_posenet(
                         "proprio_114": proprio_114.copy(),
                     })
 
+                if is_fut_05s_tick:
+                    pip_fut, pip_ax_fut, tub_fut, _ = reconstruct_3d_objects_multiview_and_fk(
+                        kin, fk_res, vis_24, seg_info
+                    )
+                    ep_fut_obs_by_base[f_idx - 15] = np.vstack([
+                        sample_cylinder_particles(pip_fut, pip_ax_fut, radius=0.008, length=0.14, n_pts=65),
+                        sample_cylinder_particles(tub_fut, np.array([0.0, 0.0, 1.0], dtype=np.float32), radius=0.010, length=0.08, n_pts=35),
+                    ])
+
                 if is_sample_tick:
                     phase_idx = get_phase_index_for_frame(f_idx, total_f, log_bounds)
                     pip_xyz, pip_axis, tube_xyz, _ = reconstruct_3d_objects_multiview_and_fk(
                         kin, fk_res, vis_24, seg_info
                     )
+                    tri_meta = seg_info.get("_triangulation", {})
+                    if tri_meta.get("pip_reproj_px", 999.0) < 900.0:
+                        reproj_errs_px.append(float(tri_meta["pip_reproj_px"]))
+                        inlier_cams_list.append(int(tri_meta["pip_inliers"]))
 
                     kin_14 = np.concatenate([
                         r_wrist, r_thumb_tip, r_index_tip,
@@ -389,6 +432,7 @@ def build_vega_wuji_dataset_and_train_posenet(
 
                     chain_hp = [fk_res["hand_particles"]]
                     chain_op = [obj_p]
+                    fut_caging_05s = active_caging_0
                     for m_step in (1, 2, 3, 4):
                         idx_m = min(f_idx + 15 * m_step, total_f - 1)
                         qm = states[idx_m]
@@ -396,6 +440,8 @@ def build_vega_wuji_dataset_and_train_posenet(
                         rlm, llm = fkm["right_hand_links_3d"], fkm["left_hand_links_3d"]
                         rc_m = 0.5 * (rlm[4] + rlm[8])
                         lc_m = 0.5 * (llm[4] + llm[8])
+                        if m_step == 1:
+                            fut_caging_05s = (rc_m if use_right_hand else lc_m).astype(np.float32)
                         pip_m = (rc_m if use_right_hand else lc_m) + vis_pip_offset
                         ax_raw_m = (rlm[0] - rlm[8]) if use_right_hand else (llm[0] - llm[8])
                         ax_m = ax_raw_m / max(float(np.linalg.norm(ax_raw_m)), 1e-6)
@@ -422,6 +468,10 @@ def build_vega_wuji_dataset_and_train_posenet(
                         tr_item = {
                             "domain": "vega_wuji_robot",
                             "episode_uid": ep_uid,
+                            "episode_name": f"{'fail' if is_fail else 'succ'}_{ep_num:03d}",
+                            "is_fail_episode": bool(is_fail),
+                            "phase_idx": int(phase_idx),
+                            "fut_caging_xyz": fut_caging_05s,
                             "hand_p": chain_hp[0],
                             "obj_p": chain_op[0],
                             "hand_disp": h_disp_05s,
@@ -429,6 +479,7 @@ def build_vega_wuji_dataset_and_train_posenet(
                             "next_obj_p": chain_op[1],
                             "rollout_4": rollout_4,
                         }
+                        ep_trans_refs.append((f_idx, tr_item))
                         if is_train_ep:
                             vega_train_trans.append(tr_item)
                         else:
@@ -475,6 +526,15 @@ def build_vega_wuji_dataset_and_train_posenet(
         for cap in caps.values():
             cap.release()
 
+        # Replace synthetic rigid offset 0.5s next_obj_p with real observed t+0.5s visual 3D reconstruction
+        for base_f, tr_item in ep_trans_refs:
+            obs_fut = ep_fut_obs_by_base.get(base_f)
+            if obs_fut is not None:
+                tr_item["next_obj_p"] = obs_fut
+                tr_item["target_obj_disp"] = obs_fut - tr_item["obj_p"]
+                if tr_item["rollout_4"] is not None:
+                    tr_item["rollout_4"][0]["gt_next_obj_p"] = obs_fut
+
         # Populate real future 2D trace targets from actual subsequent frames in this episode
         ep_cs = [s for s in critic_samples if s["episode_uid"] == ep_uid]
         for idx_c, s_c in enumerate(ep_cs):
@@ -516,10 +576,23 @@ def build_vega_wuji_dataset_and_train_posenet(
         tub_rmse_mm = float(torch.sqrt(torch.mean(torch.sum((p_tub_t - Y_te[:, 6:9]) ** 2, dim=-1))).item() * 1000.0)
         cos_sim = float(torch.mean(torch.sum(p_ax_t * Y_te[:, 3:6], dim=-1)).item())
 
+    auto_seg_summary = {
+        "segmenter_backend": "FastDINOAutoSegmenter (GroundingDINO-tiny + PyrLK Flow + RANSAC DLT)" if dino_seg is not None else "HSV Color Baseline",
+        "mean_reproj_error_px": round(float(np.mean(reproj_errs_px)), 2) if reproj_errs_px else None,
+        "mean_inlier_cams": round(float(np.mean(inlier_cams_list)), 2) if inlier_cams_list else None,
+        "mean_tick_latency_ms": round(float(np.mean(dino_seg.timing_history_ms)), 2) if (dino_seg and dino_seg.timing_history_ms) else None,
+        "dino_keyframe_calls": int(dino_seg.keyframe_calls) if dino_seg else 0,
+        "optical_flow_calls": int(dino_seg.flow_calls) if dino_seg else 0,
+        "mad_cache_hits": int(dino_seg.cache_hits) if dino_seg else 0,
+    }
     posenet_metrics = {
-        "split_protocol": "strict_episode_level_holdout",
+        "split_protocol": f"strict_episode_level_{int(round(train_frac * 100))}_{int(round((1.0 - train_frac) * 100))}_holdout",
         "train_episodes": int(n_succ_train + n_fail_train),
         "test_episodes": int(len(all_episodes) - (n_succ_train + n_fail_train)),
+        "train_succ_episodes": int(n_succ_train),
+        "train_fail_episodes": int(n_fail_train),
+        "test_succ_episodes": int(len(succ_parquets) - n_succ_train),
+        "test_fail_episodes": int(len(fail_parquets) - n_fail_train),
         "episodes_with_exact_isaac_log_steps": int(parsed_log_count),
         "urdf_actuated_joints_parsed": 59,
         "urdf_action_space_dof": 54,
@@ -528,6 +601,7 @@ def build_vega_wuji_dataset_and_train_posenet(
         "pipette_3d_pose_rmse_mm": round(pip_rmse_mm, 2),
         "centrifuge_tube_3d_pose_rmse_mm": round(tub_rmse_mm, 2),
         "pipette_axis_cosine_similarity": round(cos_sim, 4),
+        "auto_segmenter_3d_detection": auto_seg_summary,
     }
     return pose_net, posenet_metrics, vega_train_trans, vega_test_trans, critic_samples, real_consecutive_stream
 
@@ -660,6 +734,146 @@ def train_and_evaluate_world_model(
         "test_emd_sinkhorn_x1e3": round(float(np.mean(emd_1step)) * 1e3, 4),
         "test_chamfer_4step_20s_x1e3": round(float(np.mean(cd_4step)) * 1e3, 4) if cd_4step else 0.0,
         "test_emd_4step_20s_x1e3": round(float(np.mean(emd_4step)) * 1e3, 4) if emd_4step else 0.0,
+    }
+
+
+def evaluate_dpinet_slip_confusion_matrix(
+    model: nn.Module,
+    train_transitions: List[Dict[str, Any]],
+    test_transitions: List[Dict[str, Any]],
+    device: torch.device,
+    n_hand: int = 60,
+) -> Dict[str, Any]:
+    """
+    Evaluates the 0.5s DPI-Net slipping-risk predictor across all held-out 35% Simulation
+    test episodes (`Nominal Success` vs `Failure at Last`), reporting BOTH:
+    1. Step-level 0.5s particle-separation confusion matrix (pred slip risk > 0.70 vs observed > 120 mm).
+    2. Episode-level 2x2 confusion matrix (`Nominal` vs `Failure at Last`), using a threshold
+       calibrated strictly on the 65% training episodes (`zero test-set peeking`) as well as
+       the standard fixed `0.70` risk cutoff.
+    """
+    model.eval()
+
+    def _score_transitions(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        scored = []
+        with torch.no_grad():
+            for it in items:
+                x, ei, ea, cross_edges = build_particle_radius_graph(
+                    it["hand_p"], it["obj_p"], it["hand_disp"], radius_m=0.12, max_neighbors=20, device=device
+                )
+                pred_disp_all = model(x, ei, ea).cpu().numpy()
+                pred_next_obj = it["obj_p"] + pred_disp_all[n_hand:]
+                gt_next_obj = it["next_obj_p"]
+
+                fut_cag = it.get("fut_caging_xyz")
+                if fut_cag is None:
+                    fut_cag = np.mean(it["hand_p"] + it["hand_disp"], axis=0)
+
+                pred_pip_c = np.mean(pred_next_obj[:65], axis=0)
+                obs_pip_c = np.mean(gt_next_obj[:65], axis=0)
+
+                pred_dist_mm = float(np.linalg.norm(pred_pip_c - fut_cag) * 1000.0)
+                obs_dist_mm = float(np.linalg.norm(obs_pip_c - fut_cag) * 1000.0)
+                pred_risk = float(np.clip((pred_dist_mm - 55.0) / 95.0, 0.0, 1.0))
+                obs_risk = float(np.clip((obs_dist_mm - 55.0) / 95.0, 0.0, 1.0))
+
+                scored.append({
+                    "episode_name": it.get("episode_name", f"ep_{it['episode_uid']}"),
+                    "is_fail_episode": bool(it.get("is_fail_episode", False)),
+                    "phase_idx": int(it.get("phase_idx", 0)),
+                    "cross_edges": int(cross_edges),
+                    "pred_dist_mm": pred_dist_mm,
+                    "obs_dist_mm": obs_dist_mm,
+                    "pred_slip_risk": pred_risk,
+                    "obs_slip_risk": obs_risk,
+                })
+        return scored
+
+    def _binary_cm(y_true: List[int], y_pred: List[int]) -> Dict[str, Any]:
+        tp = sum(1 for yt, yp in zip(y_true, y_pred) if yt == 1 and yp == 1)
+        fp = sum(1 for yt, yp in zip(y_true, y_pred) if yt == 0 and yp == 1)
+        tn = sum(1 for yt, yp in zip(y_true, y_pred) if yt == 0 and yp == 0)
+        fn = sum(1 for yt, yp in zip(y_true, y_pred) if yt == 1 and yp == 0)
+        tot = max(tp + fp + tn + fn, 1)
+        prec = tp / max(tp + fp, 1)
+        rec = tp / max(tp + fn, 1)
+        spec = tn / max(tn + fp, 1)
+        f1 = (2.0 * prec * rec) / max(prec + rec, 1e-8)
+        return {
+            "TP_fail_pred_fail": int(tp),
+            "FP_nominal_pred_fail": int(fp),
+            "TN_nominal_pred_nominal": int(tn),
+            "FN_fail_pred_nominal": int(fn),
+            "accuracy_pct": round((tp + tn) / tot * 100.0, 2),
+            "precision_pct": round(prec * 100.0, 2),
+            "recall_pct": round(rec * 100.0, 2),
+            "specificity_pct": round(spec * 100.0, 2),
+            "f1_pct": round(f1 * 100.0, 2),
+        }
+
+    def _aggregate_episodes(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        by_ep: Dict[str, List[Dict[str, Any]]] = {}
+        for r in rows:
+            by_ep.setdefault(r["episode_name"], []).append(r)
+        eps = []
+        for ep_name, ticks in sorted(by_ep.items()):
+            late_ticks = [t for t in ticks if t["phase_idx"] >= 7] or ticks
+            carry_ticks = [t for t in ticks if 3 <= t["phase_idx"] <= 6] or ticks
+            late_risk = float(np.max([t["pred_slip_risk"] for t in late_ticks]))
+            mean_late_risk = float(np.mean([t["pred_slip_risk"] for t in late_ticks]))
+            carry_risk = float(np.mean([t["pred_slip_risk"] for t in carry_ticks]))
+            eps.append({
+                "episode_name": ep_name,
+                "ground_truth": "Failure at Last" if ticks[0]["is_fail_episode"] else "Nominal Success",
+                "is_fail_gt": 1 if ticks[0]["is_fail_episode"] else 0,
+                "n_eval_ticks": len(ticks),
+                "carry_mean_risk": round(carry_risk, 4),
+                "late_mean_risk": round(mean_late_risk, 4),
+                "late_max_risk": round(late_risk, 4),
+                "late_max_pred_mm": round(float(np.max([t["pred_dist_mm"] for t in late_ticks])), 1),
+                "late_min_cross_edges": int(min(t["cross_edges"] for t in late_ticks)),
+            })
+        return eps
+
+    train_rows = _score_transitions(train_transitions)
+    test_rows = _score_transitions(test_transitions)
+
+    # Calibrate episode late-mean-risk cutoff strictly on the 65% training set
+    train_eps = _aggregate_episodes(train_rows)
+    nom_tr = [e["late_mean_risk"] for e in train_eps if e["is_fail_gt"] == 0]
+    fail_tr = [e["late_mean_risk"] for e in train_eps if e["is_fail_gt"] == 1]
+    if nom_tr and fail_tr:
+        cal_thresh = float(np.clip(0.5 * (np.mean(nom_tr) + np.mean(fail_tr)), 0.15, 0.85))
+    else:
+        cal_thresh = 0.70
+
+    # Matrix 1: Step-level 0.5s slip-risk prediction vs observed 0.5s separation (>0.70 = >120 mm)
+    step_y_true = [1 if r["obs_slip_risk"] > 0.70 else 0 for r in test_rows]
+    step_y_pred = [1 if r["pred_slip_risk"] > 0.70 else 0 for r in test_rows]
+
+    # Matrix 2: Episode-level 35% unseen test set (`Nominal Success` vs `Failure at Last`)
+    test_eps = _aggregate_episodes(test_rows)
+    ep_y_true = [e["is_fail_gt"] for e in test_eps]
+    ep_y_pred_cal = [1 if e["late_mean_risk"] >= cal_thresh else 0 for e in test_eps]
+    ep_y_pred_070 = [1 if e["late_max_risk"] > 0.70 else 0 for e in test_eps]
+    for e, pc, p7 in zip(test_eps, ep_y_pred_cal, ep_y_pred_070):
+        e["pred_calibrated"] = "Predicted Failure" if pc == 1 else "Predicted Nominal"
+        e["pred_fixed_070"] = "Predicted Failure" if p7 == 1 else "Predicted Nominal"
+
+    return {
+        "evaluation_horizon_sec": 0.5,
+        "test_set_episodes": len(test_eps),
+        "test_set_steps": len(test_rows),
+        "train_calibrated_late_risk_threshold": round(cal_thresh, 4),
+        "step_level_05s_separation_cm": _binary_cm(step_y_true, step_y_pred),
+        "episode_level_35pct_test_cm_calibrated": _binary_cm(ep_y_true, ep_y_pred_cal),
+        "episode_level_35pct_test_cm_fixed_070": _binary_cm(ep_y_true, ep_y_pred_070),
+        "per_episode_predictions": test_eps,
+        "failure_modes_scope_note": (
+            "Evaluated across all paired 4-cam RGB + parquet categories locally/on HF "
+            "(Nominal Success vs. Failure at Last). P7 Drop-Catch (61) and P11 QP/IK (10) "
+            "exist in the 191-log audit strictly as text .log files without paired videos/parquets."
+        ),
     }
 
 
@@ -1129,6 +1343,11 @@ def main() -> None:
     )
     parser.add_argument("--full_pace", action="store_true", help="Run full-scale training on PACE-ICE GPU")
     parser.add_argument("--run_tag", type=str, default="run_3", help="Run identifier for isolated checkpoint/metrics output")
+    parser.add_argument("--split_train_frac", type=float, default=0.65, help="Fraction of simulation episodes in training split (default 0.65 -> 35% unseen sim test)")
+    parser.add_argument("--use_dino_segmenter", action="store_true", help="Use FastDINOAutoSegmenter instead of HSV color thresholding")
+    parser.add_argument("--dino_keyframe_interval", type=int, default=20, help="Ticks between GroundingDINO keyframes (optical flow runs between keyframes)")
+    parser.add_argument("--max_succ_eps", type=int, default=-1)
+    parser.add_argument("--max_fail_eps", type=int, default=-1)
     parser.add_argument("--epochs_wm", type=int, default=5)
     parser.add_argument("--epochs_critic", type=int, default=8)
     args = parser.parse_args()
@@ -1138,12 +1357,13 @@ def main() -> None:
 
     max_dex_seqs = 25 if is_full else 2
     dex_stride = 3 if is_full else 15
-    max_succ_eps = 12 if is_full else 2
-    max_fail_eps = 10 if is_full else 2
-    rft_stride = 60 if is_full else 400
+    max_succ_eps = args.max_succ_eps if args.max_succ_eps > 0 else (58 if is_full else 6)
+    max_fail_eps = args.max_fail_eps if args.max_fail_eps > 0 else (70 if is_full else 6)
+    rft_stride = 60 if is_full else 250
     pose_epochs = 120 if is_full else 20
     epochs_wm = (100 if args.epochs_wm == 5 else args.epochs_wm) if is_full else 10
     epochs_critic = (100 if args.epochs_critic == 8 else args.epochs_critic) if is_full else 12
+    use_dino = bool(args.use_dino_segmenter or is_full)
 
     print("====================================================================")
     print(f" Mode: {'FULL PACE-ICE GPU PRODUCTION (' + args.run_tag + ')' if is_full else 'LOCAL CPU PREFLIGHT'} | Device: {device}")
@@ -1180,8 +1400,11 @@ def main() -> None:
         device=device,
         max_succ_eps=max_succ_eps,
         max_fail_eps=max_fail_eps,
+        train_frac=args.split_train_frac,
         frame_stride=rft_stride,
         pose_epochs=pose_epochs,
+        use_dino_segmenter=use_dino,
+        dino_keyframe_interval=args.dino_keyframe_interval,
     )
     torch.save(pose_net.state_dict(), os.path.join(run_models_dir, "multiview_pose_net_best.pt"))
     print("  VegaU+Wuji Episode-Held-Out PoseNet Results:", json.dumps(posenet_metrics, indent=2))
@@ -1250,6 +1473,14 @@ def main() -> None:
     dpi_cotrain_metrics["train_samples"] = len(cotrain_pool)
     torch.save(dpinet_cotrain.state_dict(), os.path.join(run_models_dir, "dpinet_cotrained_best.pt"))
 
+    slip_cm_metrics = evaluate_dpinet_slip_confusion_matrix(
+        model=dpinet_cotrain,
+        train_transitions=vega_train,
+        test_transitions=vega_test,
+        device=device,
+    )
+    print("  0.5s DPI-Net Slip-Risk Confusion Matrix (35% Test Set):", json.dumps(slip_cm_metrics, indent=2))
+
     world_model_comparison = {
         "PointTransformer_Baseline_VegaWuji": pt_vega_metrics,
         "DPINet_DexYCB_GroundTruth_RGBD": dpi_dex_metrics,
@@ -1307,6 +1538,7 @@ def main() -> None:
         "benchmark_3_world_model_scaling_and_cotraining": world_model_comparison,
         "benchmark_4_fast_1hz_multimodal_neural_critic": critic_metrics,
         "benchmark_5_rft_191_episode_failure_log_audit": log_audit,
+        "benchmark_6_dpinet_slip_confusion_matrix_35pct_test": slip_cm_metrics,
     }
 
     report_path = os.path.join(results_dir, "comprehensive_benchmark_metrics.json")
