@@ -229,7 +229,10 @@ def _run_internvl_2b(
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
     mid = "OpenGVLab/InternVL3-2B-hf"
-    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    if device.type == "cuda":
+        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    else:
+        dtype = torch.float32
     proc = AutoProcessor.from_pretrained(mid)
     if hasattr(proc, "image_processor") and hasattr(proc.image_processor, "max_patches"):
         proc.image_processor.max_patches = 1
@@ -242,8 +245,12 @@ def _run_internvl_2b(
 
         if hasattr(model, "config"):
             model.config.use_cache = False
-        lcfg = LoraConfig(r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"], lora_dropout=0.05, bias="none", task_type="CAUSAL_LM")
+        # Target LLM self_attn only (avoid InternViT attention activations blowing up 22GB GPUs)
+        lcfg = LoraConfig(r=8, lora_alpha=16, target_modules=["self_attn.q_proj", "self_attn.v_proj"], lora_dropout=0.05, bias="none", task_type="CAUSAL_LM")
         model = get_peft_model(model, lcfg)
+        for pname, param in model.named_parameters():
+            if "vision_tower" in pname:
+                param.requires_grad = False
         if hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
         if hasattr(model, "gradient_checkpointing_enable"):
