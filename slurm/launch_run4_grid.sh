@@ -19,23 +19,18 @@ echo "=== 3. Chaining Stage B0 Sim Cache (4 Front-End Caches) After Stage A ==="
 JB0=$(sbatch --parsable --dependency=afterok:${JA} --array=1-4%4 slurm/run4_stage_b0_cache.sbatch)
 echo "  Stage B0 Cache Array Job ID: $JB0"
 
-echo "=== 4. Chaining Stage B1 World Model Grid (45 Jobs, %20 Max Parallel) ==="
-JB1_OUT=$(python scripts/manifest_tool_run4.py submit --stage B1 --sbatch_script slurm/run4_worker.sbatch --max_parallel 20 --dependency_job_id "$JB0")
-echo "$JB1_OUT"
-JB1=$(echo "$JB1_OUT" | grep -oE '[0-9]+' | tail -n 1)
+echo "=== 4. Chaining Stage B1+B2 Worker Pool (58 Runs across 20 Parallel Workers) ==="
+JPOOL_OUT=$(python scripts/manifest_tool_run4.py submit --stage POOL --sbatch_script slurm/run4_worker.sbatch --max_parallel 20 --dependency_job_id "$JB0")
+echo "$JPOOL_OUT"
+JPOOL=$(echo "$JPOOL_OUT" | grep -oE '[0-9]+' | tail -n 1)
 
-echo "=== 5. Chaining Stage B2 Critic Grid (13 Jobs, %20 Max Parallel) ==="
-JB2_OUT=$(python scripts/manifest_tool_run4.py submit --stage B2 --sbatch_script slurm/run4_worker.sbatch --max_parallel 20 --dependency_job_id "$JB0")
-echo "$JB2_OUT"
-JB2=$(echo "$JB2_OUT" | grep -oE '[0-9]+' | tail -n 1)
-
-echo "=== 6. Chaining Stage B3 Final Statistical Aggregator ==="
-JB3=$(sbatch --parsable --dependency=afterany:${JB1}:${JB2} slurm/run4_stage_b3_agg.sbatch)
+echo "=== 5. Chaining Stage B3 Final Statistical Aggregator ==="
+JB3=$(sbatch --parsable --dependency=afterany:${JPOOL} slurm/run4_stage_b3_agg.sbatch)
 echo "  Stage B3 Aggregator Job ID: $JB3"
 
 echo ""
-echo "[ALL QUEUED] Safe to sleep! Monitor anytime with:"
+echo "[ALL QUEUED] Safe to sleep! Total SLURM tasks: 1+7+4+20+1 = 33 (<= 50 QOS limit). Monitor anytime with:"
 echo "  squeue -u \$USER"
 echo "  python scripts/manifest_tool_run4.py status --manifest_path runs/manifest_run4.json"
 echo "  python scripts/manifest_tool_run4.py pause   # pauses remaining pending jobs"
-echo "  python scripts/manifest_tool_run4.py resume --stage B1  # resumes remaining failed/pending jobs"
+echo "  python scripts/manifest_tool_run4.py resume --stage POOL  # resumes remaining failed/pending B1+B2 jobs"

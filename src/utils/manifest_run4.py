@@ -244,12 +244,13 @@ class ManifestManagerRun4:
             return active
         try:
             res = subprocess.run(
-                ["squeue", "-u", user, "-h", "-o", "%j"],
+                ["squeue", "-u", user, "-h", "-o", "%j %A %i"],
                 capture_output=True, text=True, timeout=4,
             )
             for line in res.stdout.strip().splitlines():
-                if line.strip():
-                    active.add(line.strip())
+                for tok in line.strip().split():
+                    if tok:
+                        active.add(tok)
         except Exception:
             pass
         return active
@@ -286,19 +287,92 @@ class ManifestManagerRun4:
                             r["peak_vram_gb"] = sys_m.get("peak_vram_gb")
                             r["wall_sec"] = sys_m.get("wall_sec")
                             r["completed_at"] = data.get("completed_at")
+                            r.pop("worker_tag", None)
                             updated = True
                     except Exception:
                         pass
                 elif r["status"] != "completed":
-                    if run_id in active_slurm:
+                    wtag = r.get("worker_tag")
+                    is_active = (run_id in active_slurm) or (bool(wtag) and wtag in active_slurm)
+                    if is_active:
                         if r["status"] != "running":
                             r["status"] = "running"
                             updated = True
                     elif r["status"] == "running":
                         r["status"] = "pending"
+                        r.pop("worker_tag", None)
                         updated = True
             if updated:
                 self.save()
+
+    @staticmethod
+    def _lpt_priority(r: Dict[str, Any]) -> tuple:
+        """Schedule slowest jobs first (InternVL3-2B, 5.0s WM, 2.0s WM) to minimize tail latency."""
+        st = r.get("stage", "")
+        var = r.get("critic_variant", "")
+        if st == "B2" and "internvl" in var:
+            return (0, r.get("index", 0))
+        if st == "B1" and float(r.get("horizon_sec", 0.0)) >= 5.0:
+            return (1, r.get("index", 0))
+        if st == "B1" and float(r.get("horizon_sec", 0.0)) >= 2.0:
+            return (2, r.get("index", 0))
+        if st == "B1":
+            return (3, r.get("index", 0))
+        return (4, r.get("index", 0))
+
+    def claim_next_pending(
+        self,
+        stages: tuple = ("B1", "B2"),
+        worker_tag: str = "",
+        include_failed: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically claims the next pending run across `stages` under flock."""
+        with self._locked():
+            if os.path.exists(self.manifest_path):
+                self.load()
+            allowed = ("pending", "failed") if include_failed else ("pending",)
+            candidates = []
+            dirty = False
+            for r in self.runs:
+                if r.get("stage") not in stages:
+                    continue
+                metrics_file = os.path.join(self.runs_root, r["run_id"], "run_metrics.json")
+                if os.path.exists(metrics_file):
+                    if r.get("status") != "completed":
+                        r["status"] = "completed"
+                        r.pop("worker_tag", None)
+                        dirty = True
+                    continue
+                if r.get("status") in allowed:
+                    candidates.append(r)
+            if not candidates:
+                if dirty:
+                    self.save()
+                return None
+            candidates.sort(key=self._lpt_priority)
+            chosen = candidates[0]
+            chosen["status"] = "running"
+            chosen["worker_tag"] = worker_tag
+            chosen["error_message"] = None
+            self.save()
+            return dict(chosen)
+
+    def reset_failed_to_pending(self, stages: Optional[tuple] = None) -> int:
+        with self._locked():
+            if os.path.exists(self.manifest_path):
+                self.load()
+            cnt = 0
+            for r in self.runs:
+                if stages and r.get("stage") not in stages:
+                    continue
+                if r.get("status") == "failed":
+                    r["status"] = "pending"
+                    r["error_message"] = None
+                    r.pop("worker_tag", None)
+                    cnt += 1
+            if cnt:
+                self.save()
+            return cnt
 
     def update_status(
         self,
@@ -318,6 +392,8 @@ class ManifestManagerRun4:
             r = self.get_run(run_id)
             if r is not None:
                 r["status"] = status
+                if status in ("completed", "failed"):
+                    r.pop("worker_tag", None)
                 if peak_vram_gb is not None:
                     r["peak_vram_gb"] = peak_vram_gb
                 if wall_sec is not None:
@@ -328,11 +404,13 @@ class ManifestManagerRun4:
                     r["completed_at"] = completed_at
                 self.save()
 
-    def get_pending_runs(self, stage: Optional[str] = None) -> List[Dict[str, Any]]:
+    def get_pending_runs(self, stage: Optional[str] = None, stages: Optional[tuple] = None) -> List[Dict[str, Any]]:
         self.sync_from_disk()
         out = []
         for r in self.runs:
             if stage and r["stage"] != stage:
+                continue
+            if stages and r["stage"] not in stages:
                 continue
             if r["status"] in ("pending", "failed"):
                 out.append(r)
