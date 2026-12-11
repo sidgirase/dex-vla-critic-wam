@@ -231,6 +231,8 @@ def _run_internvl_2b(
     mid = "OpenGVLab/InternVL3-2B-hf"
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     proc = AutoProcessor.from_pretrained(mid)
+    if hasattr(proc, "image_processor") and hasattr(proc.image_processor, "max_patches"):
+        proc.image_processor.max_patches = 1
     model = AutoModelForImageTextToText.from_pretrained(mid, torch_dtype=dtype).to(device)
 
     use_trace_overlay = "seetrace" in args.critic_variant
@@ -238,15 +240,21 @@ def _run_internvl_2b(
     if "lora" in args.critic_variant:
         from peft import LoraConfig, get_peft_model
 
+        if hasattr(model, "config"):
+            model.config.use_cache = False
         lcfg = LoraConfig(r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"], lora_dropout=0.05, bias="none", task_type="CAUSAL_LM")
         model = get_peft_model(model, lcfg)
+        if hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
+        if hasattr(model, "gradient_checkpointing_enable"):
+            model.gradient_checkpointing_enable()
         opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=2e-4)
         model.train()
 
         # Stride train windows evenly so LoRA sees all 84 training episodes cleanly within GPU wall budget
         sub_tr = tr_items[:: max(1, len(tr_items) // args.vlm_train_samples)][: args.vlm_train_samples]
         for step_i, it in enumerate(sub_tr):
-            grid = _composite_2x2_pil(it["imgs_uint8"], it.get("trace_target_8") if use_trace_overlay else None)
+            grid = _composite_2x2_pil(it["imgs_uint8"], it.get("trace_target_8") if use_trace_overlay else None).resize((448, 448), Image.BILINEAR)
             lbl = _pddl_label(it)
             prompt = (
                 "<image>\nVerify robot pipetting step for PDDL planner. "
@@ -254,7 +262,8 @@ def _run_internvl_2b(
             )
             target = f"PHASE={lbl['phase']}|FAULT={lbl['fault']}|GRASPED={lbl['pipette_grasped']}|STAND={lbl['stand_aligned']}"
             full_txt = f"{prompt}\n{target}"
-            inp = proc(images=grid, text=full_txt, return_tensors="pt").to(device)
+            raw_inp = proc(images=grid, text=full_txt, return_tensors="pt")
+            inp = {k: (v.to(device, dtype=dtype) if v.is_floating_point() else v.to(device)) for k, v in raw_inp.items()}
             labels = inp["input_ids"].clone()
             out = model(**inp, labels=labels)
             opt.zero_grad()
@@ -271,13 +280,14 @@ def _run_internvl_2b(
 
     with torch.no_grad():
         for it in sub_te:
-            grid = _composite_2x2_pil(it["imgs_uint8"], it.get("trace_target_8") if use_trace_overlay else None)
+            grid = _composite_2x2_pil(it["imgs_uint8"], it.get("trace_target_8") if use_trace_overlay else None).resize((448, 448), Image.BILINEAR)
             lbl = _pddl_label(it)
             prompt = (
                 "<image>\nVerify robot pipetting step for PDDL planner. "
                 "Reply EXACT format: PHASE=<name>|FAULT=<NOMINAL/FAULT>|GRASPED=<YES/NO/UNKNOWN>|STAND=<YES/NO>"
             )
-            inp = proc(images=grid, text=prompt, return_tensors="pt").to(device)
+            raw_inp = proc(images=grid, text=prompt, return_tensors="pt")
+            inp = {k: (v.to(device, dtype=dtype) if v.is_floating_point() else v.to(device)) for k, v in raw_inp.items()}
             t_s = time.perf_counter()
             gen = model.generate(**inp, max_new_tokens=28, do_sample=False)
             lats.append((time.perf_counter() - t_s) * 1000.0)
