@@ -353,8 +353,27 @@ class MultiMethodSegmenter:
         from cutie.inference.inference_core import InferenceCore
         from cutie.utils.get_default_model import get_default_model
 
-        cutie_model = get_default_model().to(self.device).eval()
-        core = InferenceCore(cutie_model, cfg=cutie_model.cfg)
+        if not hasattr(self, "_cutie_shared_model") or self._cutie_shared_model is None:
+            try:
+                from hydra.core.global_hydra import GlobalHydra
+
+                if GlobalHydra.instance().is_initialized():
+                    GlobalHydra.instance().clear()
+            except Exception:
+                pass
+            if self.device.type == "cuda" and torch.cuda.is_available():
+                cutie_model = get_default_model().to(self.device).eval()
+            else:
+                # Cutie's get_default_model() hardcodes `.cuda()`; safely load on CPU if GPU unavailable
+                orig_cuda = torch.nn.Module.cuda
+                torch.nn.Module.cuda = lambda mod, device=None: mod
+                try:
+                    cutie_model = get_default_model().to(self.device).eval()
+                finally:
+                    torch.nn.Module.cuda = orig_cuda
+            self._cutie_shared_model = cutie_model
+
+        core = InferenceCore(self._cutie_shared_model, cfg=self._cutie_shared_model.cfg)
         self._cutie_cores[cam] = core
         return core
 

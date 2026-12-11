@@ -90,6 +90,14 @@ try:
 except Exception as e:
     print("SAM2 HF pre-fetch note:", e)
 try:
+    from hydra.core.global_hydra import GlobalHydra
+    if GlobalHydra.instance().is_initialized():
+        GlobalHydra.instance().clear()
+except Exception:
+    pass
+try:
+    from cutie.utils.download_models import download_models_if_needed
+    download_models_if_needed()
     from cutie.utils.get_default_model import get_default_model
     _cm = get_default_model()
     del _cm
