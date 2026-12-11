@@ -13,4 +13,5 @@ logs/
 *.out
 .DS_Store
 models/local_preflight/
+runs/
 dex-vla-critic-wam/

@@ -133,8 +133,9 @@ class DPINetWorldModel(nn.Module):
     Dynamic Particle Interaction Network (DPI-Net) for Cross-Embodiment Dexterous World Modeling.
     """
 
-    def __init__(self, node_dim: int = 7, edge_dim: int = 4, hidden_dim: int = 128, num_layers: int = 3):
+    def __init__(self, node_dim: int = 7, edge_dim: int = 4, hidden_dim: int = 128, num_layers: int = 3, use_contact_kernel: bool = True):
         super().__init__()
+        self.use_contact_kernel = bool(use_contact_kernel)
         self.node_encoder = nn.Sequential(
             nn.Linear(node_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
@@ -156,6 +157,8 @@ class DPINetWorldModel(nn.Module):
         for layer in self.layers:
             h = layer(h, edge_index, edge_attr)
         delta_gnn = self.decoder(h)
+        if not self.use_contact_kernel:
+            return delta_gnn
 
         # Equivariant Gaussian contact-impulse kernel: propagates hand particle displacement (x[src, 3:6])
         # along active contact edges with damped normalization so non-contacting objects (>6cm) remain stationary

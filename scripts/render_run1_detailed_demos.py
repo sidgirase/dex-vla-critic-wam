@@ -84,6 +84,7 @@ def _annotate_video_with_live_checkpoint_telemetry(
     critic: Fast1HzNeuralCritic,
     kin: ExactVegaWujiURDFKinematics,
     device: torch.device,
+    proof_label: str = "PACE RUN #1 PROOF:",
 ) -> None:
     """
     Runs live PyTorch forward passes (`Fast1HzNeuralCritic` + `DPINetWorldModel` + `MultiViewObjectPoseNet`)
@@ -157,7 +158,7 @@ def _annotate_video_with_live_checkpoint_telemetry(
         cv2.putText(footer, line1, (208, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (245, 248, 255), 1, cv2.LINE_AA)
 
         cv2.rectangle(footer, (12, 46), (195, 72), (25, 75, 50), -1)
-        cv2.putText(footer, "PACE RUN #1 PROOF:", (20, 64), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (130, 255, 165), 1, cv2.LINE_AA)
+        cv2.putText(footer, proof_label, (20, 64), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (130, 255, 165), 1, cv2.LINE_AA)
         cv2.putText(footer, line2, (208, 64), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (170, 255, 195), 1, cv2.LINE_AA)
 
         writer.write(np.vstack([top_view, footer]))

@@ -127,9 +127,13 @@ class Fast1HzNeuralCritic(nn.Module):
         proprio_physics_dim: int = 114,  # 54 joint_pos + 54 joint_vel + 6 physics lookahead features
         num_phases: int = 10,
         num_fault_classes: int = 3,
+        use_sage: bool = True,
+        use_perceiver_resampler: bool = True,
     ):
         super().__init__()
         self.d_model = d_model
+        self.use_sage = bool(use_sage)
+        self.use_perceiver_resampler = bool(use_perceiver_resampler)
         self.patch_encoder = MultiViewConvPatchEncoder(d_model=d_model)
         self.perceiver = PerceiverLatentResampler(d_model=d_model, num_latents=num_latents_per_cam)
 
@@ -162,9 +166,9 @@ class Fast1HzNeuralCritic(nn.Module):
         self.trace_head = nn.Linear(d_model, 12)
 
     def encode_single_camera(self, img_tensor: torch.Tensor, cam_idx: int) -> torch.Tensor:
-        """Encodes one camera image [B, 3, 96, 128] into 8 Perceiver tokens [B, 8, d_model]."""
+        """Encodes one camera image [B, 3, 96, 128] into 8 Perceiver tokens (or 48 raw patches if ablated)."""
         patches = self.patch_encoder(img_tensor)
-        latents = self.perceiver(patches)
+        latents = self.perceiver(patches) if self.use_perceiver_resampler else patches
         cam_emb = self.cam_embeddings(torch.tensor([cam_idx], device=img_tensor.device)).unsqueeze(0)
         return latents + cam_emb
 
@@ -192,7 +196,8 @@ class Fast1HzNeuralCritic(nn.Module):
         # before softmax inside MultiheadAttention, preventing ungrounded sink collapse at inference & training.
         seq_len = seq_norm.size(1)
         sage_attn_bias = torch.zeros((seq_len, seq_len), device=seq_norm.device, dtype=seq_norm.dtype)
-        sage_attn_bias[0:2, 2] = -2.5
+        if self.use_sage:
+            sage_attn_bias[0:2, 2] = -2.5
 
         attn_out, attn_weights = self.self_attn(
             seq_norm, seq_norm, seq_norm, attn_mask=sage_attn_bias, need_weights=True

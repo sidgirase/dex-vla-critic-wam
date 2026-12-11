@@ -249,7 +249,8 @@ def main() -> None:
     for src_p, dst_p, badge, sched in videos_to_build:
         if os.path.exists(src_p):
             _annotate_video_with_live_checkpoint_telemetry(
-                src_p, dst_p, badge, sched, pose_net, dpinet, critic, kin, device
+                src_p, dst_p, badge, sched, pose_net, dpinet, critic, kin, device,
+                proof_label="PACE RUN #2 PROOF:",
             )
 
     manifest_path = os.path.join(run2_dir, "run2_checkpoint_provenance.json")
