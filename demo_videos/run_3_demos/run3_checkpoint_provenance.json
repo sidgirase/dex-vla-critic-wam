@@ -1,0 +1,45 @@
+{
+  "checkpoints_used": {
+    "multiview_pose_net_best.pt": {
+      "sha256_prefix": "5c6bf90008f328fd",
+      "num_params": 23177,
+      "weight_l2_norm_sum": 40.812
+    },
+    "dpinet_cotrained_best.pt": {
+      "sha256_prefix": "388855db08ea588b",
+      "num_params": 317700,
+      "weight_l2_norm_sum": 306.313
+    },
+    "dpinet_vegawuji_only.pt": {
+      "sha256_prefix": "ca598b16b733338b",
+      "num_params": 317700,
+      "weight_l2_norm_sum": 336.927
+    },
+    "dpinet_vegawuji_scarce50.pt": {
+      "sha256_prefix": "565e1bf2d256fd21",
+      "num_params": 317700,
+      "weight_l2_norm_sum": 261.874
+    },
+    "dpinet_dexycb_gt.pt": {
+      "sha256_prefix": "d60783ebcaa1c918",
+      "num_params": 317700,
+      "weight_l2_norm_sum": 184.0
+    },
+    "dpinet_dexycb_rgb_only_vh.pt": {
+      "sha256_prefix": "229943e884f9ca71",
+      "num_params": 317700,
+      "weight_l2_norm_sum": 203.265
+    },
+    "point_transformer_vega.pt": {
+      "sha256_prefix": "1b916e8aa9f8e72e",
+      "num_params": 415619,
+      "weight_l2_norm_sum": 245.547
+    },
+    "fast_1hz_critic_best.pt": {
+      "sha256_prefix": "a57eecd138fca211",
+      "num_params": 397081,
+      "weight_l2_norm_sum": 421.716
+    }
+  },
+  "metrics_source": "/storage/ice1/6/8/sgirase3/dex-vla-critic-wam/results/run_3_pace_cuda_metrics.json"
+}
