@@ -241,6 +241,26 @@ def _run_internvl_2b(
         proc.image_processor.max_patches = 1
     model = AutoModelForImageTextToText.from_pretrained(mid, torch_dtype=dtype).to(device)
 
+    def _format_internvl_text(prompt_body: str, target_text: Optional[str] = None) -> str:
+        img_tok = getattr(proc, "image_token", "<IMG_CONTEXT>")
+        if hasattr(proc, "apply_chat_template") and getattr(proc, "chat_template", None):
+            msgs = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_body}]}]
+            if target_text is not None:
+                msgs.append({"role": "assistant", "content": [{"type": "text", "text": target_text}]})
+                txt_out = proc.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False)
+            else:
+                txt_out = proc.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        else:
+            txt_out = f"{img_tok}\n{prompt_body}" + (f"\n{target_text}" if target_text is not None else "")
+        if img_tok not in txt_out:
+            txt_out = txt_out.replace("<image>", img_tok) if "<image>" in txt_out else f"{img_tok}\n{txt_out}"
+        return txt_out
+
+    prompt_body = (
+        "Verify robot pipetting step for PDDL planner. "
+        "Reply EXACT format: PHASE=<name>|FAULT=<NOMINAL/FAULT>|GRASPED=<YES/NO/UNKNOWN>|STAND=<YES/NO>"
+    )
+
     use_trace_overlay = "seetrace" in args.critic_variant
     history = []
     if "lora" in args.critic_variant:
@@ -273,19 +293,22 @@ def _run_internvl_2b(
         for step_i, it in enumerate(sub_tr):
             grid = _composite_2x2_pil(it["imgs_uint8"], it.get("trace_target_8") if use_trace_overlay else None).resize((448, 448), Image.BILINEAR)
             lbl = _pddl_label(it)
-            prompt = (
-                "<image>\nVerify robot pipetting step for PDDL planner. "
-                "Reply EXACT format: PHASE=<name>|FAULT=<NOMINAL/FAULT>|GRASPED=<YES/NO/UNKNOWN>|STAND=<YES/NO>"
-            )
             target = f"PHASE={lbl['phase']}|FAULT={lbl['fault']}|GRASPED={lbl['pipette_grasped']}|STAND={lbl['stand_aligned']}"
-            full_txt = f"{prompt}\n{target}"
+            prompt_only = _format_internvl_text(prompt_body, None)
+            full_txt = _format_internvl_text(prompt_body, target)
+            p_len = proc(images=grid, text=prompt_only, crop_to_patches=False, return_tensors="pt")["input_ids"].shape[1]
             raw_inp = proc(images=grid, text=full_txt, crop_to_patches=False, return_tensors="pt")
             inp = {k: (v.to(device, dtype=dtype) if v.is_floating_point() else v.to(device)) for k, v in raw_inp.items()}
+            labels = inp["input_ids"].clone()
+            for tid in getattr(proc, "image_token_ids", []):
+                labels[labels == tid] = -100
+            if p_len < labels.shape[1] - 2:
+                labels[:, :p_len] = -100
             if step_i == 0:
                 pv_shape = tuple(inp["pixel_values"].shape) if "pixel_values" in inp else None
+                n_img_toks = int((inp["input_ids"] == getattr(proc, "image_token_id", -1)).sum().item())
                 alloc_gb = torch.cuda.memory_allocated(device) / 1e9 if device.type == "cuda" else 0.0
-                print(f"[InternVL3-2B LoRA] dtype={dtype}, pixel_values={pv_shape}, seq_len={inp['input_ids'].shape[1]}, pre_alloc_gb={alloc_gb:.2f}", flush=True)
-            labels = inp["input_ids"].clone()
+                print(f"[InternVL3-2B LoRA] dtype={dtype}, pixel_values={pv_shape}, img_toks={n_img_toks}, seq_len={inp['input_ids'].shape[1]}, pre_alloc_gb={alloc_gb:.2f}", flush=True)
             out = model(**inp, labels=labels)
             opt.zero_grad()
             out.loss.backward()
@@ -304,16 +327,14 @@ def _run_internvl_2b(
         for step_e, it in enumerate(sub_te):
             grid = _composite_2x2_pil(it["imgs_uint8"], it.get("trace_target_8") if use_trace_overlay else None).resize((448, 448), Image.BILINEAR)
             lbl = _pddl_label(it)
-            prompt = (
-                "<image>\nVerify robot pipetting step for PDDL planner. "
-                "Reply EXACT format: PHASE=<name>|FAULT=<NOMINAL/FAULT>|GRASPED=<YES/NO/UNKNOWN>|STAND=<YES/NO>"
-            )
-            raw_inp = proc(images=grid, text=prompt, crop_to_patches=False, return_tensors="pt")
+            prompt_eval = _format_internvl_text(prompt_body, None)
+            raw_inp = proc(images=grid, text=prompt_eval, crop_to_patches=False, return_tensors="pt")
             inp = {k: (v.to(device, dtype=dtype) if v.is_floating_point() else v.to(device)) for k, v in raw_inp.items()}
             if step_e == 0 and "lora" not in args.critic_variant:
                 pv_shape = tuple(inp["pixel_values"].shape) if "pixel_values" in inp else None
+                n_img_toks = int((inp["input_ids"] == getattr(proc, "image_token_id", -1)).sum().item())
                 alloc_gb = torch.cuda.memory_allocated(device) / 1e9 if device.type == "cuda" else 0.0
-                print(f"[InternVL3-2B Eval] dtype={dtype}, pixel_values={pv_shape}, seq_len={inp['input_ids'].shape[1]}, pre_alloc_gb={alloc_gb:.2f}", flush=True)
+                print(f"[InternVL3-2B Eval] dtype={dtype}, pixel_values={pv_shape}, img_toks={n_img_toks}, seq_len={inp['input_ids'].shape[1]}, pre_alloc_gb={alloc_gb:.2f}", flush=True)
             t_s = time.perf_counter()
             gen = model.generate(**inp, max_new_tokens=28, do_sample=False)
             lats.append((time.perf_counter() - t_s) * 1000.0)
