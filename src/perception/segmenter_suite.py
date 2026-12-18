@@ -467,10 +467,12 @@ class MultiMethodSegmenter:
             return []
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         if self._sam2_pred == "hf_sam2":
-            inputs = self._sam2_proc(images=Image.fromarray(rgb), input_boxes=[[[list(b) for b in boxes]]], return_tensors="pt").to(self.device)
+            inputs = self._sam2_proc(images=Image.fromarray(rgb), input_boxes=[[list(b) for b in boxes]], return_tensors="pt").to(self.device)
             with torch.no_grad():
                 out = self._sam2_hf(**inputs)
             masks_t = self._sam2_proc.post_process_masks(out.pred_masks.cpu(), inputs["original_sizes"])[0]
+            if masks_t.ndim == 3:
+                masks_t = masks_t[:, None, :, :]
             return [(masks_t[i, 0].numpy() > 0.0).astype(np.uint8) * 255 for i in range(len(boxes))]
 
         self._sam2_pred.set_image(rgb)
