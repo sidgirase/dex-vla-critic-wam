@@ -4,7 +4,7 @@
 #SBATCH --cpus-per-task=6
 #SBATCH --gres=gpu:1
 #SBATCH --partition=coc-gpu,ice-gpu
-#SBATCH --time=01:15:00
+#SBATCH --time=04:00:00
 #SBATCH --mem=32G
 #SBATCH --output=logs/run4_b0_%A_%a.out
 #SBATCH --error=logs/run4_b0_%A_%a.err
